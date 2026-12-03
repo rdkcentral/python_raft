@@ -31,6 +31,8 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 # Add the framework path to system
 dir_path = os.path.dirname(os.path.realpath(__file__))
 sys.path.append(dir_path + "/../")
@@ -54,7 +56,7 @@ class TestPowerCommand(unittest.TestCase):
         self.state = os.path.join(self.dir.name, "state")
 
     def _switch(self, **overrides):
-        config = {"on": "echo on > state", "off": "echo off > state", "cwd": self.dir.name}
+        config = {"onCommand": "echo on > state", "offCommand": "echo off > state", "cwd": self.dir.name}
         config.update(overrides)
         return powerCommand(self.log, **config)
 
@@ -70,42 +72,42 @@ class TestPowerCommand(unittest.TestCase):
         self.assertEqual(self._read_state(), "off")
 
     def test_reboot_runs_off_then_on(self):
-        switch = self._switch(on="echo on >> state", off="echo off >> state")
+        switch = self._switch(onCommand="echo on >> state", offCommand="echo off >> state")
         self.assertTrue(switch.reboot())
         with open(self.state) as f:
             self.assertEqual(f.read().split(), ["off", "on"])
 
     def test_reboot_stops_when_off_fails(self):
-        switch = self._switch(on="echo on > state", off="exit 1")
+        switch = self._switch(onCommand="echo on > state", offCommand="exit 1")
         self.assertFalse(switch.reboot())
         self.assertFalse(os.path.exists(self.state))
 
     def test_non_zero_exit_returns_false(self):
-        switch = self._switch(on="exit 3")
+        switch = self._switch(onCommand="exit 3")
         self.assertFalse(switch.powerOn())
 
     def test_timeout_returns_false(self):
-        switch = self._switch(on="sleep 5", timeout=1)
+        switch = self._switch(onCommand="sleep 5", timeout=1)
         self.assertFalse(switch.powerOn())
 
     def test_cwd_is_honoured(self):
-        switch = self._switch(on="pwd > state")
+        switch = self._switch(onCommand="pwd > state")
         self.assertTrue(switch.powerOn())
         self.assertEqual(os.path.realpath(self._read_state()), os.path.realpath(self.dir.name))
 
     def test_missing_commands_are_rejected(self):
         with self.assertRaises(ValueError):
-            powerCommand(self.log, on="true")
+            powerCommand(self.log, onCommand="true")
         with self.assertRaises(ValueError):
-            powerCommand(self.log, off="true")
+            powerCommand(self.log, offCommand="true")
         with self.assertRaises(ValueError):
-            powerCommand(self.log, on="", off="true")
+            powerCommand(self.log, onCommand="", offCommand="true")
 
     def test_power_control_dispatches_type_command(self):
         control = powerControlClass(self.log, {
             "type": "command",
-            "on": "echo on > state",
-            "off": "echo off > state",
+            "onCommand": "echo on > state",
+            "offCommand": "echo off > state",
             "cwd": self.dir.name,
         })
         self.assertIsInstance(control.powerSwitch, powerCommand)
@@ -114,6 +116,23 @@ class TestPowerCommand(unittest.TestCase):
         self.assertEqual(self._read_state(), "on")
         self.assertTrue(control.powerOff())
         self.assertFalse(control.powerOnState)
+        self.assertEqual(self._read_state(), "off")
+
+    def test_power_control_from_rack_yaml(self):
+        """The rack config is YAML: the keys must survive yaml.safe_load."""
+        config = yaml.safe_load(f"""
+powerSwitch:
+  type: "command"
+  onCommand:  "echo on > state"
+  offCommand: "echo off > state"
+  cwd: "{self.dir.name}"
+  timeout: 30
+""")["powerSwitch"]
+        control = powerControlClass(self.log, config)
+        self.assertIsInstance(control.powerSwitch, powerCommand)
+        self.assertTrue(control.powerOn())
+        self.assertEqual(self._read_state(), "on")
+        self.assertTrue(control.powerOff())
         self.assertEqual(self._read_state(), "off")
 
 

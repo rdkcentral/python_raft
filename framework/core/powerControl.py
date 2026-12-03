@@ -96,7 +96,7 @@ class powerControlClass():
         elif type == "SLP":
             self.powerSwitch = powerSLP(log, self.ip, config.get("username"), config.get("password"), config.get("outlet_id"),config.get('port',23))
         elif type == "command":
-            self.powerSwitch = powerCommand( log, **{k: v for k, v in config.items() if k != "type"} )
+            self.powerSwitch = powerCommand( log, config.get("onCommand"), config.get("offCommand"), config.get("cwd"), config.get("timeout") )
         elif type == "none":
             self.powerSwitch = powerNone( log )
         else:

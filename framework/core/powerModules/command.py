@@ -31,13 +31,14 @@
 #*   **
 #*   **   powerSwitch:
 #*   **     type: "command"
-#*   **     on:  "./emulator.sh up"      # required
-#*   **     off: "./emulator.sh down"    # required
+#*   **     onCommand:  "./emulator.sh up"      # required
+#*   **     offCommand: "./emulator.sh down"    # required
 #*   **     cwd: "/path/to/run/from"     # optional, default: current directory
 #*   **     timeout: 600                 # optional, seconds per command
 #*   **
 #*   ** The commands come from the rack configuration and run through the
-#*   ** shell, exactly as written there.
+#*   ** shell, exactly as written there. The keys are not `on:` / `off:`:
+#*   ** YAML 1.1 reads those bare words as booleans.
 #*   **
 #/* ******************************************************************************
 import subprocess
@@ -48,26 +49,26 @@ class powerCommand():
 
     DEFAULT_TIMEOUT = 600
 
-    def __init__(self, log, on=None, off=None, cwd=None, timeout=None, **kwargs):
+    def __init__(self, log, onCommand=None, offCommand=None, cwd=None, timeout=None, **kwargs):
         """
         Initialise the command power module.
 
         Args:
             log: The log module.
-            on (str): host command that powers the target on.
-            off (str): host command that powers the target off.
+            onCommand (str): host command that powers the target on.
+            offCommand (str): host command that powers the target off.
             cwd (str, optional): directory the commands run from.
             timeout (int, optional): seconds each command may take.
 
         Raises:
-            ValueError: if `on` or `off` is missing or empty.
+            ValueError: if `onCommand` or `offCommand` is missing or empty.
         """
         self.log = log
-        missing = [name for name, value in (("on", on), ("off", off)) if not value]
+        missing = [name for name, value in (("onCommand", onCommand), ("offCommand", offCommand)) if not value]
         if missing:
             raise ValueError("powerSwitch type 'command' needs: {}".format(", ".join(missing)))
-        self.on = on
-        self.off = off
+        self.on = onCommand
+        self.off = offCommand
         self.cwd = cwd
         self.timeout = int(timeout) if timeout else self.DEFAULT_TIMEOUT
         self.log.info("powerCommand(on=[{}], off=[{}])".format(self.on, self.off))
@@ -96,7 +97,7 @@ class powerCommand():
 
     def powerOn(self):
         """
-        Run the `on` command.
+        Run the `onCommand` command.
 
         Returns:
             bool: True if the command exited 0.
@@ -105,7 +106,7 @@ class powerCommand():
 
     def powerOff(self):
         """
-        Run the `off` command.
+        Run the `offCommand` command.
 
         Returns:
             bool: True if the command exited 0.

@@ -93,7 +93,7 @@ rackConfig:
                         # [type: "apc", ip:"", username:"", password:"" ]  rack apc switch
                         # [type: "olimex", ip:"", port:"optional", relay:""  ]
                         # [type: "SLP", ip:"", username: "", password: "", outlet_id:"", port:"optional"]
-                        # [type: "command", on: "host command", off: "host command", cwd: "optional", timeout: "optional"]
+                        # [type: "command", onCommand: "host command", offCommand: "host command", cwd: "optional", timeout: "optional"]
                         # [type: "none" ] if section doesn't exist then type:none will be used
 
                     # [ hdmiCECController: optional ] - Specifies hdmiCECController for the slot
