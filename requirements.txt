@@ -67,3 +67,4 @@ wcwidth==0.2.14
 wrapt==1.16.0
 wsproto==1.2.0
 yarl==1.9.4
+librosa==0.10.2.post1
