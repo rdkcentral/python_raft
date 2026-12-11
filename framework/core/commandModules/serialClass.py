@@ -30,6 +30,7 @@
 #/* *****************************************************************************
 
 
+import time
 import serial as serial
 
 from framework.core.commandModules.consoleInterface import consoleInterface
@@ -45,7 +46,7 @@ class serialSession(consoleInterface):
 
     """
   
-    def __init__(self, log, workspacePath, serialPort, baudRate=115200, prompt=None) -> None:
+    def __init__(self, log, workspacePath, serialPort, baudRate=115200, prompt=None, charDelay=0.005) -> None:
         super().__init__(log, prompt)
         self.workspacePath = workspacePath
         self.serialPort = serialPort
@@ -53,6 +54,8 @@ class serialSession(consoleInterface):
         self.baudRate = baudRate
         self.type="serial"
         self.is_open = False
+        # seconds between bytes; avoids device UART RX overrun
+        self.charDelay = charDelay
         # TODO: Pass in the rest of the serial configuration
 
         # Initiate serial session , parity = serial.PARITY_NONE, stopbits = serial.STOPBITS_ONE, xonxoff=False,
@@ -76,7 +79,7 @@ class serialSession(consoleInterface):
 
         Returns:
             bool: True if serial session opened successfully.
-        """        
+        """
         try:
             self.serialCon.port = self.serialPort
             if not self.serialCon.is_open:
@@ -100,7 +103,7 @@ class serialSession(consoleInterface):
         if self.serialFileHandler:
             self.log.debug("Successfully closed Serial log file")
             try:
-                self.serialFileHandler.close()        
+                self.serialFileHandler.close()
             except (OSError, IOError) as e:
                 self.log.error('Failed to close serial log file')
                 self.log.error(e)
@@ -148,7 +151,7 @@ class serialSession(consoleInterface):
         except Exception as e:
             self.log.error('Failed to writelines from Serial log  - %s' % e)
         return writeString
-    
+
     def write(self, message:list|str, lineFeed:str="\n", wait_for_prompt:bool=False) -> bool:
         """Write to serial console.
         Optional: waits for prompt.
@@ -173,12 +176,16 @@ class serialSession(consoleInterface):
             msg += lineFeed
             outputMessage = msg.encode('utf-8')
             try:
-                self.serialCon.write(outputMessage)
+                for i in range(len(outputMessage)):
+                    self.serialCon.write(outputMessage[i:i + 1])
+                    self.serialCon.flush()
+                    if self.charDelay:
+                        time.sleep(self.charDelay)
             except Exception as e:
                 self.log.error('Failed to write to serial - %s' % e)
                 return False
         return True
-    
+
     def writeLines(self, message):
         """Write to serial console.
 
