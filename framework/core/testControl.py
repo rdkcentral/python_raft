@@ -50,6 +50,7 @@ import signal
 dir_path = os.path.dirname(os.path.realpath(__file__))
 
 from framework.core.logModule import logModule
+from framework.core.streamToFile import captureStandardStreams
 from . logModule import DEBUG, INFO, WARNING, ERROR, CRITICAL
 
 from framework.core.rackController import rackController
@@ -473,6 +474,10 @@ class testController():
         Returns:
             bool: True if test passes, False otherwise.
         """
+        with captureStandardStreams(self.testLogPath):
+            return self._run(powerOff)
+
+    def _run(self, powerOff=True):
         self.session.open()
 
         result = self.waitForBoot()

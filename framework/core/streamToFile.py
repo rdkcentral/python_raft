@@ -1,9 +1,73 @@
 #!/usr/bin/env python3
 
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase, SEEK_CUR
+import logging
+import os
+import sys
 from threading import Thread
 from os import path
 import time
+
+
+class TeeStream:
+    """Write text to both an original stream and a log file."""
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log_file = log_file
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        written = self._stream.write(text)
+        self._log_file.write(text)
+        return written
+
+    def flush(self):
+        self._stream.flush()
+        self._log_file.flush()
+
+
+@contextmanager
+def captureStandardStreams(logPath):
+    """Capture Python stdout and stderr while continuing to display them."""
+    os.makedirs(logPath, exist_ok=True)
+    stdout_path = path.join(logPath, "python_stdout.log")
+    stderr_path = path.join(logPath, "python_stderr.log")
+
+    with open(stdout_path, "a", encoding="utf-8") as stdout_log:
+        with open(stderr_path, "a", encoding="utf-8") as stderr_log:
+            original_streams = []
+            loggers = [logging.getLogger()]
+            loggers.extend(
+                logger
+                for logger in logging.root.manager.loggerDict.values()
+                if isinstance(logger, logging.Logger)
+            )
+
+            for logger in loggers:
+                for handler in logger.handlers:
+                    if not isinstance(handler, logging.StreamHandler):
+                        continue
+                    stream = handler.stream
+                    if stream is sys.stdout:
+                        log_file = stdout_log
+                    elif stream is sys.stderr:
+                        log_file = stderr_log
+                    else:
+                        continue
+                    handler.setStream(TeeStream(stream, log_file))
+                    original_streams.append((handler, stream))
+
+            try:
+                with redirect_stdout(TeeStream(sys.stdout, stdout_log)):
+                    with redirect_stderr(TeeStream(sys.stderr, stderr_log)):
+                        yield
+            finally:
+                for handler, stream in original_streams:
+                    handler.setStream(stream)
 
 
 class StreamToFile():
