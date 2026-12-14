@@ -474,7 +474,7 @@ class testController():
         Returns:
             bool: True if test passes, False otherwise.
         """
-        with captureStandardStreams(self.testLogPath):
+        with captureStandardStreams(self.log.logFile.baseFilename):
             return self._run(powerOff)
 
     def _run(self, powerOff=True):

@@ -87,7 +87,7 @@ class RAFTUnitTestCase(unittest.TestCase):
 
     def run(self, result=None):
         """Run this test while capturing Python stdout and stderr."""
-        with captureStandardStreams(self.log.logPath):
+        with captureStandardStreams(self.log.logFile.baseFilename):
             return super().run(result)
 
 
