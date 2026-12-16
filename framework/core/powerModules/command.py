@@ -39,7 +39,8 @@
 #*   ** The commands come from the rack configuration. Each is split into
 #*   ** arguments with shell quoting rules (shlex) and run directly, with no
 #*   ** shell: pipes, redirection, `&&` and variables are not interpreted.
-#*   ** A command that needs them names its shell, e.g.
+#*   ** Commands with pipes, redirection, && or variables must be written
+#*   ** as `sh -c '...'`, e.g.
 #*   **     onCommand: "sh -c './emulator.sh up && ./wait_for_boot.sh'"
 #*   ** A command may also be given as a list of arguments.
 #*   **
