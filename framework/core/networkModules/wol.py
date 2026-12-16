@@ -66,7 +66,7 @@ class networkWol():
         # construction with a clear error, rather than silently at wake() time.
         self._hex_mac = self._normalise_mac(mac)
         self.broadcast = broadcast or "255.255.255.255"
-        self.port = int(port) if port else 9
+        self.port = self._validate_port(port)
         self.log.info("networkWol(mac={}, broadcast={}, port={})".format(
             self.mac, self.broadcast, self.port))
 
@@ -84,6 +84,31 @@ class networkWol():
                 "Invalid Wake-on-LAN 'mac' address: {!r} "
                 "(expected 12 hex digits, e.g. aa:bb:cc:dd:ee:ff)".format(mac))
         return hex_mac
+
+    @staticmethod
+    def _validate_port(port):
+        """Validate the UDP port as an integer in the range 1-65535.
+
+        ``None`` or an empty string selects the default port 9. Integers and
+        decimal strings (as YAML may supply) are accepted; anything else,
+        including booleans and floats, is rejected.
+
+        Raises:
+            ValueError: with a clear, field-named message if the port is not
+                an integer from 1 to 65535.
+        """
+        if port is None or port == "":
+            return 9
+        value = None
+        if isinstance(port, int) and not isinstance(port, bool):
+            value = port
+        elif isinstance(port, str) and port.strip().isdigit():
+            value = int(port.strip())
+        if value is None or not 1 <= value <= 65535:
+            raise ValueError(
+                "Invalid Wake-on-LAN 'port': {!r} "
+                "(expected an integer from 1 to 65535, typically 7 or 9)".format(port))
+        return value
 
     def _magic_packet(self):
         """Build the Wake-on-LAN magic packet: 6x 0xFF followed by the MAC x16."""

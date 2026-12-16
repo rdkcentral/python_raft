@@ -68,6 +68,19 @@ class TestNetworkWol(unittest.TestCase):
             with self.assertRaises(ValueError):
                 networkWol(self.log, bad)
 
+    def test_port_default_and_accepted_values(self):
+        """No port gives 9; integers and decimal strings in range are kept."""
+        self.assertEqual(networkWol(self.log, MAC).port, 9)
+        self.assertEqual(networkWol(self.log, MAC, port=None).port, 9)
+        for port, expected in ((7, 7), ("9", 9), (1, 1), (65535, 65535)):
+            self.assertEqual(networkWol(self.log, MAC, port=port).port, expected)
+
+    def test_invalid_port_rejected_at_construction(self):
+        """A bad port fails fast with a clear ValueError, not at wake() time."""
+        for bad in (0, -1, 65536, 70000, "abc", "9x", 9.5, True, [9]):
+            with self.assertRaisesRegex(ValueError, "Wake-on-LAN 'port'"):
+                networkWol(self.log, MAC, port=bad)
+
     def test_wake_sends_magic_packet(self):
         """wake() sends the magic packet to the configured broadcast:port."""
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
