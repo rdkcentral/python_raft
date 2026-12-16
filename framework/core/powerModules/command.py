@@ -36,13 +36,23 @@
 #*   **     cwd: "/path/to/run/from"     # optional, default: current directory
 #*   **     timeout: 600                 # optional, seconds per command
 #*   **
-#*   ** The commands come from the rack configuration and run through the
-#*   ** shell, exactly as written there. The keys are not `on:` / `off:`:
-#*   ** YAML 1.1 reads those bare words as booleans.
+#*   ** The commands come from the rack configuration. Each is split into
+#*   ** arguments with shell quoting rules (shlex) and run directly, with no
+#*   ** shell: pipes, redirection, `&&` and variables are not interpreted.
+#*   ** A command that needs them names its shell, e.g.
+#*   **     onCommand: "sh -c './emulator.sh up && ./wait_for_boot.sh'"
+#*   ** A command may also be given as a list of arguments.
+#*   **
+#*   ** The keys are not `on:` / `off:`: YAML 1.1 reads those bare words as
+#*   ** booleans.
 #*   **
 #/* ******************************************************************************
+import os
+import shlex
 import subprocess
 import time
+
+_WINDOWS = os.name == "nt"
 
 
 class powerCommand():
@@ -55,8 +65,8 @@ class powerCommand():
 
         Args:
             log: The log module.
-            onCommand (str): host command that powers the target on.
-            offCommand (str): host command that powers the target off.
+            onCommand (str or list): host command that powers the target on.
+            offCommand (str or list): host command that powers the target off.
             cwd (str, optional): directory the commands run from.
             timeout (int, optional): seconds each command may take.
 
@@ -73,11 +83,24 @@ class powerCommand():
         self.timeout = int(timeout) if timeout else self.DEFAULT_TIMEOUT
         self.log.info("powerCommand(on=[{}], off=[{}])".format(self.on, self.off))
 
+    @staticmethod
+    def _argv(command):
+        """The argument list for a command given as a string or a list."""
+        if isinstance(command, (list, tuple)):
+            return [str(arg) for arg in command]
+        if _WINDOWS:
+            # Windows takes a command line string; CreateProcess splits it.
+            return command
+        return shlex.split(command)
+
     def _run(self, verb, command):
         """Run one command; True when it exits 0."""
         self.log.info("powerCommand().{}: {}".format(verb, command))
         try:
-            result = subprocess.run(command, shell=True, cwd=self.cwd,
+            argv = self._argv(command)
+            if not argv:
+                raise ValueError("empty command")
+            result = subprocess.run(argv, cwd=self.cwd,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     timeout=self.timeout, text=True)
         except subprocess.TimeoutExpired as error:
@@ -85,7 +108,7 @@ class powerCommand():
             if error.output:
                 self.log.error(error.output if isinstance(error.output, str) else error.output.decode(errors="replace"))
             return False
-        except OSError as error:
+        except (OSError, ValueError) as error:
             self.log.error("powerCommand().{}: could not run [{}]: {}".format(verb, command, error))
             return False
         if result.returncode != 0:

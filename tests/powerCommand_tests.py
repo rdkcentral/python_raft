@@ -23,27 +23,146 @@
 #*
 #*   ** @brief : Automated unit tests for the command power module.
 #*   **          Runs under `python3 -m unittest` -- no device/rack config
-#*   **          required (the commands are local shell commands).
+#*   **          required (the commands are local host commands).
+#*   **          The module is loaded from its file, so these tests need
+#*   **          only the standard library; the powerControlClass dispatch
+#*   **          tests also need framework.core's dependencies and skip,
+#*   **          saying so, when those are not installed.
 #* ******************************************************************************
 
+import importlib.util
+import logging
 import os
+import shlex
 import sys
 import tempfile
 import unittest
 
-import yaml
-
-# Add the framework path to system
 dir_path = os.path.dirname(os.path.realpath(__file__))
-sys.path.append(dir_path + "/../")
+repo_path = os.path.realpath(os.path.join(dir_path, ".."))
 
-from framework.core.powerControl import powerControlClass
-from framework.core.powerModules.command import powerCommand
-from framework.core.logModule import logModule
+# Load command.py by path: importing framework.core would pull in paramiko,
+# selenium and the rest, which the module itself does not need.
+_spec = importlib.util.spec_from_file_location(
+    "raft_power_command", os.path.join(repo_path, "framework", "core", "powerModules", "command.py"))
+command = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(command)
+powerCommand = command.powerCommand
+
+PY = shlex.quote(sys.executable)
+POSIX = os.name == "posix"
+
+# Appends its first argument to ./state, one line per call.
+RECORD = "import sys\nwith open('state', 'a') as f: f.write(sys.argv[1] + '\\n')\n"
+# Writes its arguments to ./argv, one per line.
+ARGV = "import sys\nwith open('argv', 'w') as f: f.write('\\n'.join(sys.argv[1:]))\n"
 
 
 class TestPowerCommand(unittest.TestCase):
-    """Unit tests for the command power module and its dispatch."""
+    """Unit tests for the command power module."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.log = logging.getLogger("powerCommandTest")
+        cls.log.setLevel(logging.CRITICAL)
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.state = os.path.join(self.dir.name, "state")
+        for name, text in (("record.py", RECORD), ("argv.py", ARGV)):
+            with open(os.path.join(self.dir.name, name), "w") as f:
+                f.write(text)
+
+    def _record(self, word):
+        return "{} record.py {}".format(PY, word)
+
+    def _switch(self, **overrides):
+        config = {"onCommand": self._record("on"), "offCommand": self._record("off"), "cwd": self.dir.name}
+        config.update(overrides)
+        return powerCommand(self.log, **config)
+
+    def _read_state(self):
+        with open(self.state) as f:
+            return f.read().split()
+
+    def test_on_and_off_run_their_commands(self):
+        switch = self._switch()
+        self.assertTrue(switch.powerOn())
+        self.assertTrue(switch.powerOff())
+        self.assertEqual(self._read_state(), ["on", "off"])
+
+    def test_reboot_runs_off_then_on(self):
+        self.assertTrue(self._switch().reboot())
+        self.assertEqual(self._read_state(), ["off", "on"])
+
+    def test_reboot_stops_when_off_fails(self):
+        switch = self._switch(offCommand="{} -c 'raise SystemExit(1)'".format(PY))
+        self.assertFalse(switch.reboot())
+        self.assertFalse(os.path.exists(self.state))
+
+    def test_non_zero_exit_returns_false(self):
+        switch = self._switch(onCommand="{} -c 'raise SystemExit(3)'".format(PY))
+        self.assertFalse(switch.powerOn())
+
+    def test_timeout_returns_false(self):
+        switch = self._switch(onCommand="{} -c 'import time; time.sleep(5)'".format(PY), timeout=1)
+        self.assertFalse(switch.powerOn())
+
+    def test_cwd_is_honoured(self):
+        switch = self._switch(onCommand="{} -c 'import os; open(\"state\", \"w\").write(os.getcwd())'".format(PY))
+        self.assertTrue(switch.powerOn())
+        self.assertEqual(os.path.realpath(self._read_state()[0]), os.path.realpath(self.dir.name))
+
+    def test_missing_commands_are_rejected(self):
+        with self.assertRaises(ValueError):
+            powerCommand(self.log, onCommand="true")
+        with self.assertRaises(ValueError):
+            powerCommand(self.log, offCommand="true")
+        with self.assertRaises(ValueError):
+            powerCommand(self.log, onCommand="", offCommand="true")
+
+    # Argument handling: no shell between the config and the command.
+
+    @unittest.skipUnless(POSIX, "POSIX shell quoting rules")
+    def test_string_command_is_split_without_a_shell(self):
+        switch = self._switch(onCommand="{} argv.py \"two words\" '$HOME' ; $HOME > out".format(PY))
+        self.assertTrue(switch.powerOn())
+        with open(os.path.join(self.dir.name, "argv")) as f:
+            self.assertEqual(f.read().split("\n"), ["two words", "$HOME", ";", "$HOME", ">", "out"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "out")))
+
+    def test_list_command_is_passed_as_is(self):
+        switch = self._switch(onCommand=[sys.executable, "argv.py", "a b", "$HOME", "|"], timeout=10)
+        self.assertTrue(switch.powerOn())
+        with open(os.path.join(self.dir.name, "argv")) as f:
+            self.assertEqual(f.read().split("\n"), ["a b", "$HOME", "|"])
+
+    def test_unbalanced_quotes_return_false(self):
+        self.assertFalse(self._switch(onCommand="echo \"oops").powerOn())
+
+    def test_missing_program_returns_false(self):
+        self.assertFalse(self._switch(onCommand="./no-such-program up").powerOn())
+
+
+def _power_control():
+    """powerControlClass and logModule, or None without framework.core's dependencies."""
+    sys.path.insert(0, repo_path)
+    try:
+        from framework.core.powerControl import powerControlClass
+        from framework.core.logModule import logModule
+        from framework.core.powerModules.command import powerCommand as dispatched
+    except ImportError as error:
+        return None, None, None, str(error)
+    return powerControlClass, logModule, dispatched, None
+
+
+powerControlClass, logModule, dispatchedCommand, _import_error = _power_control()
+
+
+@unittest.skipIf(powerControlClass is None, "framework.core dependencies not installed: {}".format(_import_error))
+class TestPowerControlDispatch(unittest.TestCase):
+    """powerControlClass builds a powerCommand for type: command."""
 
     @classmethod
     def setUpClass(cls):
@@ -54,86 +173,43 @@ class TestPowerCommand(unittest.TestCase):
         self.dir = tempfile.TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         self.state = os.path.join(self.dir.name, "state")
-
-    def _switch(self, **overrides):
-        config = {"onCommand": "echo on > state", "offCommand": "echo off > state", "cwd": self.dir.name}
-        config.update(overrides)
-        return powerCommand(self.log, **config)
+        with open(os.path.join(self.dir.name, "record.py"), "w") as f:
+            f.write(RECORD)
 
     def _read_state(self):
         with open(self.state) as f:
-            return f.read().strip()
-
-    def test_on_and_off_run_their_commands(self):
-        switch = self._switch()
-        self.assertTrue(switch.powerOn())
-        self.assertEqual(self._read_state(), "on")
-        self.assertTrue(switch.powerOff())
-        self.assertEqual(self._read_state(), "off")
-
-    def test_reboot_runs_off_then_on(self):
-        switch = self._switch(onCommand="echo on >> state", offCommand="echo off >> state")
-        self.assertTrue(switch.reboot())
-        with open(self.state) as f:
-            self.assertEqual(f.read().split(), ["off", "on"])
-
-    def test_reboot_stops_when_off_fails(self):
-        switch = self._switch(onCommand="echo on > state", offCommand="exit 1")
-        self.assertFalse(switch.reboot())
-        self.assertFalse(os.path.exists(self.state))
-
-    def test_non_zero_exit_returns_false(self):
-        switch = self._switch(onCommand="exit 3")
-        self.assertFalse(switch.powerOn())
-
-    def test_timeout_returns_false(self):
-        switch = self._switch(onCommand="sleep 5", timeout=1)
-        self.assertFalse(switch.powerOn())
-
-    def test_cwd_is_honoured(self):
-        switch = self._switch(onCommand="pwd > state")
-        self.assertTrue(switch.powerOn())
-        self.assertEqual(os.path.realpath(self._read_state()), os.path.realpath(self.dir.name))
-
-    def test_missing_commands_are_rejected(self):
-        with self.assertRaises(ValueError):
-            powerCommand(self.log, onCommand="true")
-        with self.assertRaises(ValueError):
-            powerCommand(self.log, offCommand="true")
-        with self.assertRaises(ValueError):
-            powerCommand(self.log, onCommand="", offCommand="true")
+            return f.read().split()
 
     def test_power_control_dispatches_type_command(self):
         control = powerControlClass(self.log, {
             "type": "command",
-            "onCommand": "echo on > state",
-            "offCommand": "echo off > state",
+            "onCommand": "{} record.py on".format(PY),
+            "offCommand": "{} record.py off".format(PY),
             "cwd": self.dir.name,
         })
-        self.assertIsInstance(control.powerSwitch, powerCommand)
+        self.assertIsInstance(control.powerSwitch, dispatchedCommand)
         self.assertTrue(control.powerOn())
         self.assertTrue(control.powerOnState)
-        self.assertEqual(self._read_state(), "on")
         self.assertTrue(control.powerOff())
         self.assertFalse(control.powerOnState)
-        self.assertEqual(self._read_state(), "off")
+        self.assertEqual(self._read_state(), ["on", "off"])
 
     def test_power_control_from_rack_yaml(self):
         """The rack config is YAML: the keys must survive yaml.safe_load."""
+        import yaml
         config = yaml.safe_load(f"""
 powerSwitch:
   type: "command"
-  onCommand:  "echo on > state"
-  offCommand: "echo off > state"
+  onCommand:  '{PY} record.py on'
+  offCommand: '{PY} record.py off'
   cwd: "{self.dir.name}"
   timeout: 30
 """)["powerSwitch"]
         control = powerControlClass(self.log, config)
-        self.assertIsInstance(control.powerSwitch, powerCommand)
+        self.assertIsInstance(control.powerSwitch, dispatchedCommand)
         self.assertTrue(control.powerOn())
-        self.assertEqual(self._read_state(), "on")
         self.assertTrue(control.powerOff())
-        self.assertEqual(self._read_state(), "off")
+        self.assertEqual(self._read_state(), ["on", "off"])
 
 
 if __name__ == "__main__":
