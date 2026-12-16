@@ -43,13 +43,20 @@
 #*   **     onCommand: "sh -c './emulator.sh up && ./wait_for_boot.sh'"
 #*   ** A command may also be given as a list of arguments.
 #*   **
+#*   ** Each command runs in its own session and process group. On timeout
+#*   ** the whole group is killed (on Windows, its process tree), so no child
+#*   ** of the command can power the target on after it was reported as
+#*   ** failed.
+#*   **
 #*   ** The keys are not `on:` / `off:`: YAML 1.1 reads those bare words as
 #*   ** booleans.
 #*   **
 #/* ******************************************************************************
 import os
 import shlex
+import signal
 import subprocess
+import tempfile
 import time
 
 _WINDOWS = os.name == "nt"
@@ -93,29 +100,62 @@ class powerCommand():
             return command
         return shlex.split(command)
 
+    @staticmethod
+    def _kill_group(process):
+        """Kill the command and every process it started, then reap it."""
+        if _WINDOWS:
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        if process.poll() is None:
+            process.kill()
+        process.wait()
+
     def _run(self, verb, command):
         """Run one command; True when it exits 0."""
         self.log.info("powerCommand().{}: {}".format(verb, command))
-        try:
-            argv = self._argv(command)
-            if not argv:
-                raise ValueError("empty command")
-            result = subprocess.run(argv, cwd=self.cwd,
-                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                    timeout=self.timeout, text=True)
-        except subprocess.TimeoutExpired as error:
-            self.log.error("powerCommand().{}: timed out after {}s: {}".format(verb, self.timeout, command))
-            if error.output:
-                self.log.error(error.output if isinstance(error.output, str) else error.output.decode(errors="replace"))
-            return False
-        except (OSError, ValueError) as error:
-            self.log.error("powerCommand().{}: could not run [{}]: {}".format(verb, command, error))
-            return False
-        if result.returncode != 0:
-            self.log.error("powerCommand().{}: exit {}: {}".format(verb, result.returncode, command))
-            if result.stdout:
-                self.log.error(result.stdout)
-            return False
+        # Output goes to a file, not a pipe: a child left running on
+        # purpose (a VM started in the background) would hold a pipe open
+        # and stall the read until the timeout.
+        with tempfile.TemporaryFile(mode="w+", errors="replace") as output:
+            try:
+                argv = self._argv(command)
+                if not argv:
+                    raise ValueError("empty command")
+                if _WINDOWS:
+                    group = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+                else:
+                    group = {"start_new_session": True}
+                process = subprocess.Popen(argv, cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                           stdout=output, stderr=subprocess.STDOUT, **group)
+            except (OSError, ValueError) as error:
+                self.log.error("powerCommand().{}: could not run [{}]: {}".format(verb, command, error))
+                return False
+            try:
+                returncode = process.wait(timeout=self.timeout)
+            except subprocess.TimeoutExpired:
+                self._kill_group(process)
+                self.log.error("powerCommand().{}: timed out after {}s: {}".format(verb, self.timeout, command))
+                output.seek(0)
+                text = output.read()
+                if text:
+                    self.log.error(text)
+                return False
+            except BaseException:
+                # Interrupted (e.g. Ctrl-C): leave nothing running.
+                self._kill_group(process)
+                raise
+            if returncode != 0:
+                self.log.error("powerCommand().{}: exit {}: {}".format(verb, returncode, command))
+                output.seek(0)
+                text = output.read()
+                if text:
+                    self.log.error(text)
+                return False
         return True
 
     def powerOn(self):

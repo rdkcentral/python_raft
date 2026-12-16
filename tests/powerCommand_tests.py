@@ -34,8 +34,10 @@ import importlib.util
 import logging
 import os
 import shlex
+import signal
 import sys
 import tempfile
+import time
 import unittest
 
 dir_path = os.path.dirname(os.path.realpath(__file__))
@@ -56,6 +58,28 @@ POSIX = os.name == "posix"
 RECORD = "import sys\nwith open('state', 'a') as f: f.write(sys.argv[1] + '\\n')\n"
 # Writes its arguments to ./argv, one per line.
 ARGV = "import sys\nwith open('argv', 'w') as f: f.write('\\n'.join(sys.argv[1:]))\n"
+
+
+def _alive(pid):
+    """True while pid is a running (not zombie) process."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open("/proc/{}/stat".format(pid)) as f:
+            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except OSError:
+        return True
+
+
+def _kill(pid):
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
 
 
 class TestPowerCommand(unittest.TestCase):
@@ -85,6 +109,22 @@ class TestPowerCommand(unittest.TestCase):
     def _read_state(self):
         with open(self.state) as f:
             return f.read().split()
+
+    def _child_pid(self):
+        """The pid a command wrote to ./child.pid; killed at cleanup."""
+        path = os.path.join(self.dir.name, "child.pid")
+        deadline = time.monotonic() + 5
+        while True:
+            if os.path.exists(path):
+                with open(path) as f:
+                    text = f.read().strip()
+                if text:
+                    break
+            self.assertLess(time.monotonic(), deadline, "child.pid never written")
+            time.sleep(0.05)
+        pid = int(text)
+        self.addCleanup(_kill, pid)
+        return pid
 
     def test_on_and_off_run_their_commands(self):
         switch = self._switch()
@@ -143,6 +183,37 @@ class TestPowerCommand(unittest.TestCase):
 
     def test_missing_program_returns_false(self):
         self.assertFalse(self._switch(onCommand="./no-such-program up").powerOn())
+
+    # Process group: nothing the command started outlives a timeout.
+
+    @unittest.skipUnless(POSIX, "POSIX process groups")
+    def test_timeout_kills_the_commands_children(self):
+        switch = self._switch(onCommand="sh -c 'sleep 60 & echo $! > child.pid; wait'", timeout=1)
+        result = switch.powerOn()
+        pid = self._child_pid()
+        self.assertFalse(result)
+        deadline = time.monotonic() + 2
+        while _alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertFalse(_alive(pid), "child of the timed-out command is still running")
+
+    @unittest.skipUnless(POSIX, "POSIX process groups")
+    def test_no_power_on_after_a_timeout(self):
+        switch = self._switch(onCommand="sh -c '(sleep 2; \"{}\" record.py on) & wait'".format(sys.executable),
+                              timeout=1)
+        self.assertFalse(switch.powerOn())
+        time.sleep(2.5)
+        self.assertFalse(os.path.exists(self.state), "a child powered on after the timeout")
+
+    @unittest.skipUnless(POSIX, "POSIX background jobs")
+    def test_background_child_does_not_hold_up_success(self):
+        switch = self._switch(onCommand="sh -c 'sleep 30 & echo $! > child.pid'", timeout=10)
+        start = time.monotonic()
+        result = switch.powerOn()
+        elapsed = time.monotonic() - start
+        self._child_pid()
+        self.assertTrue(result)
+        self.assertLess(elapsed, 5)
 
 
 def _power_control():
