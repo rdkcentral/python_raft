@@ -53,6 +53,7 @@ from framework.core.powerModules.apc import powerAPC
 from framework.core.powerModules.hs100 import powerHS100
 from framework.core.powerModules.SLP import powerSLP
 from framework.core.powerModules.none import powerNone
+from framework.core.powerModules.command import powerCommand
 from framework.core.utilities import utilities
 
 from framework.core.logModule import logModule
@@ -94,6 +95,8 @@ class powerControlClass():
             self.powerSwitch = powerTapo( log, **config)
         elif type == "SLP":
             self.powerSwitch = powerSLP(log, self.ip, config.get("username"), config.get("password"), config.get("outlet_id"),config.get('port',23))
+        elif type == "command":
+            self.powerSwitch = powerCommand( log, config.get("onCommand"), config.get("offCommand"), config.get("cwd"), config.get("timeout") )
         elif type == "none":
             self.powerSwitch = powerNone( log )
         else:
