@@ -40,6 +40,7 @@ path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 sys.path.append(path)
 
 from framework.core.singleton import SINGLETON
+from framework.core.streamToFile import captureStandardStreams
 from framework.core.utilities import utilities
 
 class RAFTUnitTestCase(unittest.TestCase):
@@ -83,6 +84,11 @@ class RAFTUnitTestCase(unittest.TestCase):
     @verbosity.setter
     def verbosity(self, verbosity:int):
         self._singleton.setVerbosity(verbosity)
+
+    def run(self, result=None):
+        """Run this test while capturing Python stdout and stderr."""
+        with captureStandardStreams(self.log.logFile.baseFilename):
+            return super().run(result)
 
 
 class RAFTUnitTestSuite(unittest.TestSuite):

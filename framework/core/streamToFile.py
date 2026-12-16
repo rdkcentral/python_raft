@@ -1,9 +1,119 @@
 #!/usr/bin/env python3
 
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from io import IOBase, SEEK_CUR
-from threading import Thread
+import logging
+import sys
+from threading import Lock, Thread
 from os import path
 import time
+
+
+class TeeStream:
+    """Write text to both an original stream and a log file."""
+
+    def __init__(self, stream, log_file):
+        self._stream = stream
+        self._log_file = log_file
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+    def write(self, text):
+        written = self._stream.write(text)
+        self._log_file.write(text)
+        return written
+
+    def flush(self):
+        self._stream.flush()
+        self._log_file.flush()
+
+
+class _ConsoleLogCaptureFilter(logging.Filter):
+    def __init__(self, handler, log_file_path, log_file, record_marker, write_lock):
+        super().__init__()
+        self._handler = handler
+        self._log_file_path = path.abspath(log_file_path)
+        self._log_file = log_file
+        self._record_marker = record_marker
+        self._write_lock = write_lock
+
+    def filter(self, record):
+        logger = logging.getLogger(record.name)
+        while logger is not None:
+            if any(
+                isinstance(handler, logging.FileHandler)
+                and path.abspath(handler.baseFilename) == self._log_file_path
+                for handler in logger.handlers
+            ):
+                return True
+            if not logger.propagate:
+                break
+            logger = logger.parent
+
+        if getattr(record, self._record_marker, False):
+            return True
+
+        setattr(record, self._record_marker, True)
+        try:
+            message = self._handler.format(record)
+        except Exception:
+            return True
+
+        with self._write_lock:
+            self._log_file.write(message)
+            self._log_file.write(self._handler.terminator)
+            self._log_file.flush()
+        return True
+
+
+@contextmanager
+def captureStandardStreams(logFilePath):
+    """Append Python stdout and stderr to the existing test log and console."""
+    if not path.isfile(logFilePath):
+        raise FileNotFoundError(f"Test log does not exist: {logFilePath}")
+
+    with open(logFilePath, "a", encoding="utf-8", buffering=1) as console_log:
+        added_filters = []
+        handlers = []
+        loggers = [logging.getLogger()]
+        loggers.extend(
+            logger
+            for logger in logging.root.manager.loggerDict.values()
+            if isinstance(logger, logging.Logger)
+        )
+
+        for logger in loggers:
+            for handler in logger.handlers:
+                if (
+                    isinstance(handler, logging.StreamHandler)
+                    and not isinstance(handler, logging.FileHandler)
+                    and handler.stream in (sys.stdout, sys.stderr)
+                    and handler not in handlers
+                ):
+                    handlers.append(handler)
+
+        record_marker = f"_raft_console_capture_{id(console_log)}"
+        write_lock = Lock()
+
+        try:
+            for handler in handlers:
+                capture_filter = _ConsoleLogCaptureFilter(
+                    handler,
+                    logFilePath,
+                    console_log,
+                    record_marker,
+                    write_lock,
+                )
+                handler.addFilter(capture_filter)
+                added_filters.append((handler, capture_filter))
+
+            with redirect_stdout(TeeStream(sys.stdout, console_log)):
+                with redirect_stderr(TeeStream(sys.stderr, console_log)):
+                    yield
+        finally:
+            for handler, capture_filter in added_filters:
+                handler.removeFilter(capture_filter)
 
 
 class StreamToFile():
