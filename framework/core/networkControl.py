@@ -29,6 +29,8 @@
 #*   **
 #* ******************************************************************************
 
+import math
+
 from framework.core.networkModules.wol import networkWol
 from framework.core.utilities import utilities
 
@@ -49,8 +51,8 @@ class networkControlClass():
         self.name = config.get("name") or config.get("type")
 
         # If variables are not passed in the config they will be defaulted to retryCount: [1], retryDelay: [30]
-        self.retryCount = config.get("retryCount", 1)
-        self.retryDelay = config.get("retryDelay", 30)
+        self.retryCount = self._validate_retry_count(config.get("retryCount", 1))
+        self.retryDelay = self._validate_retry_delay(config.get("retryDelay", 30))
 
         self.networkModule = None
         type = config.get("type")
@@ -59,6 +61,45 @@ class networkControlClass():
         else:
             self.log.error("Network controller type [{}] unknown".format(type))
         return
+
+    @staticmethod
+    def _validate_retry_count(value):
+        """Validate ``retryCount`` as an integer >= 1 (YAML digit strings accepted).
+
+        Raises:
+            ValueError: naming ``retryCount`` if the value is invalid.
+        """
+        count = None
+        if isinstance(value, int) and not isinstance(value, bool):
+            count = value
+        elif isinstance(value, str) and value.strip().isdigit():
+            count = int(value.strip())
+        if count is None or count < 1:
+            raise ValueError(
+                "Invalid network 'retryCount': {!r} "
+                "(expected an integer of 1 or more)".format(value))
+        return count
+
+    @staticmethod
+    def _validate_retry_delay(value):
+        """Validate ``retryDelay`` as a number of seconds >= 0 (YAML numeric strings accepted).
+
+        Raises:
+            ValueError: naming ``retryDelay`` if the value is invalid.
+        """
+        delay = None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            delay = value
+        elif isinstance(value, str):
+            try:
+                delay = float(value.strip())
+            except ValueError:
+                delay = None
+        if delay is None or not math.isfinite(delay) or delay < 0:
+            raise ValueError(
+                "Invalid network 'retryDelay': {!r} "
+                "(expected a number of seconds, 0 or more)".format(value))
+        return delay
 
     def wake(self):
         """Wake the device over the network (e.g. Wake-on-LAN magic packet).

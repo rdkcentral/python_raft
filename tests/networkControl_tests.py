@@ -81,6 +81,41 @@ class TestNetworkWol(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Wake-on-LAN 'port'"):
                 networkWol(self.log, MAC, port=bad)
 
+    def test_broadcast_default_and_accepted_values(self):
+        """No broadcast gives 255.255.255.255; valid IPv4 addresses are kept."""
+        self.assertEqual(networkWol(self.log, MAC).broadcast, "255.255.255.255")
+        self.assertEqual(networkWol(self.log, MAC, broadcast=None).broadcast, "255.255.255.255")
+        self.assertEqual(networkWol(self.log, MAC, broadcast="192.168.1.255").broadcast, "192.168.1.255")
+
+    def test_invalid_broadcast_rejected_at_construction(self):
+        """A bad broadcast address fails fast with a clear ValueError."""
+        for bad in ("256.1.1.1", "192.168.1", "not-an-ip", "::1", 12345):
+            with self.assertRaisesRegex(ValueError, "Wake-on-LAN 'broadcast'"):
+                networkWol(self.log, MAC, broadcast=bad)
+
+    def test_retry_settings_accepted_values(self):
+        """Defaults apply; integers, numbers and YAML digit strings are accepted."""
+        control = networkControlClass(self.log, {"type": "wol", "mac": MAC})
+        self.assertEqual((control.retryCount, control.retryDelay), (1, 30))
+        control = networkControlClass(
+            self.log, {"type": "wol", "mac": MAC, "retryCount": "3", "retryDelay": "0"})
+        self.assertEqual((control.retryCount, control.retryDelay), (3, 0))
+        control = networkControlClass(
+            self.log, {"type": "wol", "mac": MAC, "retryCount": 2, "retryDelay": 1.5})
+        self.assertEqual((control.retryCount, control.retryDelay), (2, 1.5))
+
+    def test_invalid_retry_count_rejected_at_construction(self):
+        """A bad retryCount fails fast with a ValueError naming the setting."""
+        for bad in (0, -1, "x", "1.5", 2.5, True, None):
+            with self.assertRaisesRegex(ValueError, "'retryCount'"):
+                networkControlClass(self.log, {"type": "wol", "mac": MAC, "retryCount": bad})
+
+    def test_invalid_retry_delay_rejected_at_construction(self):
+        """A bad retryDelay fails fast with a ValueError naming the setting."""
+        for bad in (-1, "-1", "soon", float("nan"), float("inf"), True, None):
+            with self.assertRaisesRegex(ValueError, "'retryDelay'"):
+                networkControlClass(self.log, {"type": "wol", "mac": MAC, "retryDelay": bad})
+
     def test_wake_sends_magic_packet(self):
         """wake() sends the magic packet to the configured broadcast:port."""
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

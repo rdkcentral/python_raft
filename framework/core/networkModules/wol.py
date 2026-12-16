@@ -29,6 +29,7 @@
 #*   **
 #* ******************************************************************************
 
+import ipaddress
 import socket
 
 
@@ -65,7 +66,7 @@ class networkWol():
         # Validate/normalise the MAC up front so a misconfiguration fails at
         # construction with a clear error, rather than silently at wake() time.
         self._hex_mac = self._normalise_mac(mac)
-        self.broadcast = broadcast or "255.255.255.255"
+        self.broadcast = self._validate_broadcast(broadcast)
         self.port = self._validate_port(port)
         self.log.info("networkWol(mac={}, broadcast={}, port={})".format(
             self.mac, self.broadcast, self.port))
@@ -84,6 +85,28 @@ class networkWol():
                 "Invalid Wake-on-LAN 'mac' address: {!r} "
                 "(expected 12 hex digits, e.g. aa:bb:cc:dd:ee:ff)".format(mac))
         return hex_mac
+
+    @staticmethod
+    def _validate_broadcast(broadcast):
+        """Validate the broadcast address as a dotted-quad IPv4 address.
+
+        ``None`` or an empty string selects the limited broadcast
+        255.255.255.255.
+
+        Raises:
+            ValueError: with a clear, field-named message if the address is
+                not a valid IPv4 address.
+        """
+        if broadcast is None or broadcast == "":
+            return "255.255.255.255"
+        try:
+            if not isinstance(broadcast, str):
+                raise ValueError
+            return str(ipaddress.IPv4Address(broadcast.strip()))
+        except ValueError:
+            raise ValueError(
+                "Invalid Wake-on-LAN 'broadcast' address: {!r} "
+                "(expected an IPv4 address, e.g. 192.168.1.255)".format(broadcast)) from None
 
     @staticmethod
     def _validate_port(port):
