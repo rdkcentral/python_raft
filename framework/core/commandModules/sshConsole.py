@@ -155,6 +155,9 @@ class sshConsole(consoleInterface):
         username (str): Username for logging into the host.
         password (str): Password for logging into the host.
         key (str, optional): Filepath of the private key to log in with.
+        key_only (bool, optional): If True, that key is all the box is offered: no other key, from
+            ~/.ssh or an SSH agent, and no password. The password then only unlocks the key file,
+            if it needs one. Defaults to False.
         known_hosts (str, optional): Filepath of known_hosts file to use. A host whose key is not
             in it, or differs, is refused. Without one, any key is accepted.
         port (int, optional): SSH port of the host. Defaults to 22.
@@ -162,12 +165,14 @@ class sshConsole(consoleInterface):
         proxy (str, optional): SOCKS5 proxy to connect through, such as socks5h://127.0.0.1:1080.
     """
 
-    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None, proxy=None) -> None:
+    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None, proxy=None,
+                 key_only=False) -> None:
         super().__init__(log, prompt)
         self.address = address
         self.username = username
         self.password = password
         self.key = key
+        self.key_only = key_only
         self.port = port
         self.known_hosts = known_hosts
         self.proxy = proxy
@@ -210,7 +215,20 @@ class sshConsole(consoleInterface):
             password = self.password or ''
 
             # Only use key-based auth if a key file is explicitly provided
-            if self.key:
+            if self.key_only:
+                if not self.key:
+                    raise ValueError("key_only is set, and there is no key")
+                self.console.connect(
+                    self.address,
+                    username=self.username,
+                    passphrase=password,
+                    key_filename=os.path.expanduser(self.key),
+                    port=self.port,
+                    look_for_keys=False,
+                    allow_agent=False,
+                    **options
+                )
+            elif self.key:
                 self.console.connect(
                     self.address,
                     username=self.username,

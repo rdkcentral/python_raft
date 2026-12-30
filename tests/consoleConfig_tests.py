@@ -36,11 +36,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 import paramiko
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import BestAvailableEncryption, Encoding, PrivateFormat
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 
 from framework.core.deviceManager import consoleClass
-from tests.consoleTestServers import USERNAME, sshServer
+from tests.consoleTestServers import PASSWORD, USERNAME, sshServer
 
 PROXY = "socks5h://127.0.0.1:1080"
 
@@ -90,6 +92,32 @@ class TestConsoleConfig(unittest.TestCase):
                     session = self.session(type="ssh", ip="127.0.0.1", port=server.port, username=USERNAME, **given)
                     self.addCleanup(session.close)
                     self.assertEqual(session.open(timeout=10), opens)
+
+    def test_ssh_key_only_offers_nothing_else(self):
+        good, other = (paramiko.RSAKey.generate(2048) for _ in range(2))
+        os.mkdir(f"{self.workspace}.ssh")
+        good.write_private_key_file(f"{self.workspace}.ssh/id_rsa")
+        locked = Ed25519PrivateKey.generate().private_bytes(Encoding.PEM, PrivateFormat.OpenSSH, BestAvailableEncryption(b"unlock"))
+        with open(f"{self.workspace}locked", "wb") as file:
+            file.write(locked)
+        unlocked = paramiko.Ed25519Key.from_private_key_file(f"{self.workspace}locked", "unlock")
+        other.write_private_key_file(f"{self.workspace}other")
+        with patch.dict(os.environ, HOME=self.workspace):
+            os.environ.pop("SSH_AUTH_SOCK", None)
+            for keys, given, opens in (
+                    ([good], {"key": "~/other"}, True),  # By the key in ~/.ssh.
+                    ([good], {"key": "~/other", "key_only": False}, True),
+                    ([good], {"key": "~/other", "key_only": True}, False),
+                    ([unlocked], {"key": "~/locked", "key_only": True, "password": "unlock"}, True),
+                    ([], {"key": "~/other", "password": PASSWORD}, True),
+                    ([], {"key": "~/other", "key_only": True, "password": PASSWORD}, False),
+                    ([good], {"key_only": True}, False)):
+                with self.subTest(given, keys=len(keys)):
+                    server = sshServer(paramiko.RSAKey.generate(2048), keys=keys)
+                    self.addCleanup(server.stop)
+                    session = self.session(type="ssh", ip="127.0.0.1", port=server.port, username=USERNAME, **given)
+                    self.addCleanup(session.close)
+                    self.assertEqual(session.open(timeout=10), opens, session.log.error.call_args)
 
     def test_telnet_proxy(self):
         self.assertEqual(self.telnet(proxy=PROXY).proxy, PROXY)

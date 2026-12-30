@@ -96,6 +96,7 @@ Both take a file or a folder, and go over the connection of the console, so its 
 | Setting | Consoles | Value | Default |
 | --- | --- | --- | --- |
 | `key` | SSH | Path of the private key to log in with, for a device that refuses passwords | The password |
+| `key_only` | SSH | `true` to offer that key and nothing else: no key from `~/.ssh` or an SSH agent, and no password. For a device that refuses after a few tries. `password` then only unlocks the key file | `false` |
 | `known_hosts` | SSH | Path of a known hosts file. A host whose key is not in it, or has changed, is refused | Any key is accepted |
 | `proxy` | SSH, Telnet | A SOCKS5 proxy, `socks5h://[user:password@]host[:port]`. It looks up the host name | None |
 | `dataBits` | serial | 5, 6, 7 or 8 | 8 |

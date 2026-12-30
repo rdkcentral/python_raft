@@ -89,7 +89,7 @@ class consoleClass():
                 log.error("ssh console config has not been provided an [ip/address]")
             if not username:
                 log.error("ssh console config has not been provided an [username]")
-            self.session = sshConsole(log, address, username, password, key=key, known_hosts=known_hosts, port=port, prompt=self.prompt, proxy=config.get("proxy"))
+            self.session = sshConsole(log, address, username, password, key=key, known_hosts=known_hosts, port=port, prompt=self.prompt, proxy=config.get("proxy"), key_only=bool(config.get("key_only")))
         elif self.type == "serial":
             port = config.get("port")
             baudRate = config.get("baudRate")
