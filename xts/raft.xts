@@ -1,0 +1,89 @@
+# * *****************************************************************************
+# *
+# * If not stated otherwise in this file or this component's LICENSE file the
+# * following copyright and licenses apply:
+# *
+# * Copyright 2026 RDK Management
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# *
+# http://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# *
+#* ******************************************************************************
+
+# Commands that work a box with python_raft. Add them from a clone of this repository, then:
+#   xts alias add xts/raft.xts --name raft
+#   xts raft setup
+#   xts raft run --config rack.yml uname -a
+#   xts raft help run
+schema: xts/1
+requires:
+  xts: ">=2.1.0"
+brief: "Work a box: run commands, join its console, copy files, power, keys, reboot"
+
+help:
+  description: "Show the options of a command, such as run"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" help "$@"
+  params: {passthrough: true}
+  safety: safe
+setup:
+  description: "Make the Python environment that the other commands need, or bring it up to date"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" setup "$@"
+  params: {passthrough: true}
+  safety: safe
+run:
+  description: "Run a command on the box, with its output as it comes, and end with its exit code"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" run "$@"
+  params: {passthrough: true}
+  safety: safe
+console:
+  description: "Join the SSH, serial or telnet console of the box. Ctrl-] then . leaves"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" console "$@"
+  params: {passthrough: true}
+  safety: safe
+copy:
+  description: "Copy a file or a folder to or from the box. A path on the box starts with :"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" copy "$@"
+  params: {passthrough: true}
+  safety: safe
+key:
+  description: "Press keys of the remote control, such as HOME"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" key "$@"
+  params: {passthrough: true}
+  safety: safe
+power:
+  description: "Work the power of the box"
+  "on":
+    description: "Turn the power on"
+    command: exec sh "$XTS_FILE_DIR/raft.sh" power on "$@"
+    params: {passthrough: true}
+    safety: safe
+  "off":
+    description: "Turn the power off"
+    command: exec sh "$XTS_FILE_DIR/raft.sh" power off "$@"
+    params: {passthrough: true}
+    safety: destructive
+  cycle:
+    description: "Turn the power off, and on again after 5 seconds"
+    command: exec sh "$XTS_FILE_DIR/raft.sh" power cycle "$@"
+    params: {passthrough: true}
+    safety: destructive
+reboot:
+  description: "Reboot the box from its own console, and wait until it has started again"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" reboot "$@"
+  params: {passthrough: true}
+  safety: destructive
+restart:
+  description: "Restart a systemd service on the box"
+  command: exec sh "$XTS_FILE_DIR/raft.sh" restart "$@"
+  params: {passthrough: true}
+  safety: destructive
