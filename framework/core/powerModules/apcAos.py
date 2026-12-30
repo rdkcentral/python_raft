@@ -29,6 +29,7 @@
 #*   **
 #* *****************************************************************************
 
+import re
 import time
 from framework.core.commandModules.telnetClass import telnet
 
@@ -65,10 +66,13 @@ class powerApcAos():
 
     def open(self):
         """Open a Telnet connection to the APC power switch.
+
+        Returns:
+            bool: True if the switch is ready for a command, False otherwise.
         """
         self.telnet = telnet(self.log, "", self.hostName, self.userName, self.password, self.port)
         self.telnet.connect("User Name :", "Password  :")
-        self.waitForPrompt()
+        return self.waitForPrompt()
 
     def close(self):
         """Close the Telnet connection to the APC power switch.
@@ -77,9 +81,13 @@ class powerApcAos():
 
     def waitForPrompt(self):
         """Wait for the command prompt from the APC power switch.
+
+        Returns:
+            bool: True if it came with no error (the switch has codes from E100 up for those).
         """
         data = self.telnet.read_until(CMD_PROMPT)
         self.log.info(data)
+        return CMD_PROMPT in data and not re.search(r"\bE1\d\d:", data)
 
     def sendCommand(self, cmd):
         """
@@ -87,11 +95,14 @@ class powerApcAos():
 
         Args:
             cmd (str): Command to send.
+
+        Returns:
+            bool: True if the switch took the command, False otherwise.
         """
-        self.open()
-        self.telnet.write(cmd)
-        self.waitForPrompt()
+        ready = self.open()
+        result = ready and self.telnet.write(cmd) and self.waitForPrompt()
         self.close()
+        return result
 
     def powerOn(self):
         """
@@ -101,8 +112,7 @@ class powerApcAos():
             bool: True if the operation is successful, False otherwise.
         """
         self.log.debug("powerApcAos().powerOn")
-        self.sendCommand(POWER_ON + " " + str(self.outletNumber))
-        return True
+        return self.sendCommand(POWER_ON + " " + str(self.outletNumber))
 
     def powerOff(self):
         """
@@ -112,8 +122,7 @@ class powerApcAos():
             bool: True if the operation is successful, False otherwise.
         """
         self.log.debug("powerApcAos().powerOff")
-        self.sendCommand(POWER_OFF + " " + str(self.outletNumber))
-        return True
+        return self.sendCommand(POWER_OFF + " " + str(self.outletNumber))
         
     def reboot(self):
         """
