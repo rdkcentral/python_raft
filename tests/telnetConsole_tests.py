@@ -214,6 +214,19 @@ class TestOpen(telnetTestCase):
         with self.assertRaisesRegex(consoleOpenError, "refused"):
             self.console(port=self.closedPort()).attach()
 
+    def test_password_is_not_logged(self):
+        console = self.console(username="root", password="secret")
+
+        def box():
+            connection = self.server.connection()
+            connection.sendall(b"login: ")
+            receive(connection, 6)
+            connection.sendall(b"Password: ")
+
+        threading.Thread(target=box, daemon=True).start()
+        self.assertTrue(console.open())
+        self.assertNotIn("secret", str(console.log.mock_calls))
+
     def test_login_answers_both_prompts(self):
         console = self.console(username="root", password="secret")
         said = []
@@ -246,6 +259,15 @@ class TestProxy(telnetTestCase):
         self.server.connection().sendall(b"hello> ")
         self.assertEqual(console.read_until("> "), "hello> ")
         self.assertEqual(self.proxy.asked, [("box.invalid", self.server.port)])
+
+    def test_proxy_password_is_not_logged_or_raised(self):
+        self.proxy.stop()
+        console = self.console(proxy=f"socks5h://me:hidden@127.0.0.1:{self.proxy.port}")
+        with self.assertRaises(consoleOpenError) as caught:
+            console.open(raise_on_error=True)
+        with self.assertRaises(OSError) as raised:
+            console.open()
+        self.assertNotIn("hidden", f"{caught.exception} {raised.exception} {console.log.mock_calls}")
 
     def test_attach(self):
         console = self.console(host="box.invalid", proxy=f"socks5h://127.0.0.1:{self.proxy.port}")

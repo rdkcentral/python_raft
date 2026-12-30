@@ -441,7 +441,7 @@ class telnet(consoleInterface):
         self.tn.write(username.encode())
         if self.password is None:
             return True
-        self.log.info( "Password : [{}]".format( self.password))
+        self.log.info("Sending the password")
         readData = self.read_until(password_prompt)
         if len(readData) == 0:
             return False
