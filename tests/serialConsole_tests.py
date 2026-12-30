@@ -138,6 +138,21 @@ class TestAttach(serialTestCase):
         self.assertFalse(console.serialCon.is_open)
 
 
+class TestWrite(serialTestCase):
+    """write() takes one line or a list of them."""
+
+    def test_line(self):
+        self.assertTrue(self.console().write("one"))
+        self.assertEqual(os.read(self.box, 100), b"one\n")
+
+    def test_list_of_lines(self):
+        self.assertTrue(self.console().write(["one", "two"]))
+        sent = b""
+        while len(sent) < 8:
+            sent += os.read(self.box, 100)
+        self.assertEqual(sent, b"one\ntwo\n")
+
+
 class TestOpen(serialTestCase):
     """A port that cannot be opened."""
 

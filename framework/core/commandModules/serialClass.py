@@ -273,13 +273,13 @@ class serialSession(consoleInterface):
         """
         if not self.is_open:
             self.open()
-        self.log.debug("Writing to Serial [{}]".format(message.strip()))
         if wait_for_prompt:
             if not self.waitForPrompt():
                 return False
         if isinstance( message, str ):
             message = [message]
         for msg in message:
+            self.log.debug("Writing to Serial [{}]".format(msg.strip()))
             msg += lineFeed
             outputMessage = msg.encode('utf-8')
             try:
