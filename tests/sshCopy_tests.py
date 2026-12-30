@@ -492,8 +492,10 @@ class TestFailure(copyTestCase):
         for copy, source, target in self.bothWays():
             put(f"{source}/a", bytes(8_000_000))
             put(f"{target}/a", "old")
-            with self.assertRaisesRegex(consoleError, "Failed to copy"):
+            with self.assertRaises(consoleError) as caught:
                 copy(f"{source}/a", f"{target}/a", progress=lambda *_: self.server.dropAll())
+            self.assertEqual(str(caught.exception), f"Failed to copy [{source}/a] to [{target}/a] - "
+                             "the SSH connection to 127.0.0.1 was lost")
             self.assertEqual(get(f"{target}/a"), b"old")
             # What a box cannot be told to remove stays beside the file.
             for each in os.listdir(self.box):

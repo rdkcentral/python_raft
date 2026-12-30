@@ -50,6 +50,8 @@ from .steadyWork import steadyWork
 CHUNK = 65536
 # Seconds to wait for the box to remove what a failed copy left.
 CLEAN_TIMEOUT = 15
+# Seconds to wait to be told that the connection was lost, once something has failed.
+LOST_TIMEOUT = 0.5
 # Older kernels take no more than 128 KiB of arguments for one program.
 ARGUMENTS_SIZE = 60000
 # The programs a box may have to tell whether a file has changed, best first.
@@ -247,6 +249,8 @@ class sshCopy:
 
     def _execute(self, command: bytes, work, timeout: float = None) -> tuple:
         """Run a command that says which process it is, and then do some work with its channel."""
+        failures = []
+
         def begin(channel):
             # After whatever the files say that a shell reads as it starts.
             mark, said = self._mark.encode() + b" ", b""
@@ -256,13 +260,30 @@ class sshCopy:
                     return b""  # It did not start. The exit code and errors say why.
                 said += data
             self._process = int(said.partition(mark)[2])
-            return work(channel)
+            try:
+                return work(channel)
+            except consoleError as e:
+                failures.append(e)
+                raise
 
         self._process = None
         steady = None if timeout else self._steady
         if timeout is None and self._deadline is not None:
             timeout = max(0, self._deadline - time.monotonic())
-        done = self._console._execute(b"echo " + self._mark.encode() + b" $$; " + command, begin, timeout, steady=steady)
+        try:
+            done = self._console._execute(b"echo " + self._mark.encode() + b" $$; " + command, begin, timeout, steady=steady)
+        except (consoleOpenError, consoleTimeoutError):
+            raise
+        except consoleError as e:
+            if e in failures:
+                raise
+            # Its message holds the command, which says nothing to whoever asked for the copy.
+            transport = self._console.console.get_transport()
+            if transport is not None and e.__cause__ is not None:
+                transport.join(LOST_TIMEOUT)
+            if e.__cause__ is None or transport is None or not transport.is_active():
+                raise consoleError(f"the SSH connection to {self._console.address} was lost") from e
+            raise consoleError(f"the box did not run a step of the copy: {e.__cause__}") from e
         if self._process is None and done[0] == 0:
             raise consoleError("the box did not run a step of the copy, and does not say why")
         self._process = None

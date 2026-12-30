@@ -606,6 +606,16 @@ class TestCopy(boxTestCase):
             self.assertEqual(process.communicate(timeout=LIMIT), (b"", b"raft: interrupted\n"))
             self.assertEqual((process.returncode, os.listdir(f"{self.home}/new")), (128 + numbers[0], []))
 
+    def test_lost_connection_says_which_copy(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        self.tool("tar", f"echo $$ > {self.home}/pid; exec sleep 300")
+        process = self.start([*BOX, "copy", "--config", self.config(), "large", ":there"])
+        pid = int(waitFor(lambda: os.path.exists(f"{self.home}/pid") and get(f"{self.home}/pid"), "the copy to begin"))
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        self.server.dropAll()
+        self.assertEqual(process.communicate(timeout=LIMIT), (
+            b"", b"raft: Failed to copy [large] to [there] - the SSH connection to 127.0.0.1 was lost\n"))
+
     def test_progress_is_shown_on_a_terminal(self):
         person = terminal(self, [*BOX, "copy", "--config", self.config(), "file", ":there"])
         self.assertEqual(person.wait(), 0)
