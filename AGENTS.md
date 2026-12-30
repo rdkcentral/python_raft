@@ -57,6 +57,8 @@ python_raft/
         sshConsole.py         # SSH via paramiko
         serialClass.py        # Serial via pyserial
         telnetClass.py        # Telnet via telnetlib
+        consoleStream.py      # Raw byte stream returned by attach()
+        proxySocket.py        # Connections through a SOCKS5 proxy
       powerModules/
         none.py               # No-op power
         hs100.py              # TP-Link HS100
@@ -309,8 +311,10 @@ All consoles implement `consoleInterface` (abstract base class):
 
 ```python
 class consoleInterface(ABC):
-    def open(self) -> bool
+    def open(self, raise_on_error=False) -> bool   # True: raises consoleOpenError with the reason
     def close(self) -> bool
+    def run(self, command, timeout=60) -> commandResult          # SSH only
+    def attach(self, columns=80, rows=24, term="xterm") -> consoleStream
     def read_until(self, value: str, timeout: int = 10) -> str
     def read_all(self) -> str
     def write(self, message: list|str, lineFeed="\n", wait_for_prompt=False) -> bool
@@ -318,11 +322,19 @@ class consoleInterface(ABC):
     # property: timeout (int, seconds)
 ```
 
+`commandResult` has `exit_code`, `stdout` and `stderr`. `run` raises `consoleTimeoutError` when the
+command does not finish in time. `consoleStream` carries raw bytes: `read(timeout=None)`,
+`write(data)`, `resize(columns, rows)` (SSH only) and `close()`. See
+[Command Modules](docs/modules/command_modules.md).
+
 ### 4.1 SSH (`sshConsole`)
 
 Uses `paramiko.SSHClient`. Supports key-based and password auth.
 
-Config fields: `type: "ssh"`, `address`/`ip`, `username`, `password`, `port` (default 22), `known_hosts`, `prompt`.
+Config fields: `type: "ssh"`, `address`/`ip`, `username`, `password`, `port` (default 22), `known_hosts`, `proxy`, `prompt`.
+
+With `known_hosts`, a host whose key is not in the file, or has changed, is refused. Without it any
+key is accepted. `proxy` is a SOCKS5 proxy, such as `socks5h://127.0.0.1:1080`.
 
 Extra method: `open_interactive_shell()`, `read(timeout=10)`.
 
@@ -330,7 +342,7 @@ Extra method: `open_interactive_shell()`, `read(timeout=10)`.
 
 Uses `pyserial`.
 
-Config fields honored today: `type: "serial"`, `port` (e.g. "/dev/ttyUSB0"), `baudRate` (default 115200), `prompt`. Note: `serialSession` only passes `port` and `baudRate` (with a fixed 300s timeout) to `pyserial` — `dataBits`/`stopBits`/`parity`/`flowControl` are not applied even if present in the config (pyserial defaults are used: 8/N/1, no flow control).
+Config fields: `type: "serial"`, `port` (e.g. "/dev/ttyUSB0"), `baudRate` (default 115200), `dataBits` (default 8), `parity` (`None`, `Even`, `Odd`, `Mark` or `Space`), `stopBits` (default 1), `flowControl` (`None`, `xonxoff`, `rtscts` or `dsrdtr`), `prompt`.
 
 ### 4.3 Telnet (`telnet`)
 
@@ -338,7 +350,7 @@ Uses `telnetlib`. On Python 3.13+ (where `telnetlib` was removed from the
 standard library) a built-in minimal `Telnet` compatibility shim is used
 automatically, so telnet consoles keep working without the stdlib module.
 
-Config fields: `type: "telnet"`, `address`/`ip`, `username`, `password`, `port` (default 23), `username_prompt`, `password_prompt`, `prompt`.
+Config fields: `type: "telnet"`, `address`/`ip`, `username`, `password`, `port` (default 23), `username_prompt`, `password_prompt`, `proxy`, `prompt`.
 
 ---
 
