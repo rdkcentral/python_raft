@@ -152,12 +152,16 @@ class consoleInterface(metaclass=ABCMeta):
         """
         raise NotImplementedError('users must define write() to use this base class')
 
-    def run(self, command: str, timeout: float = 60) -> commandResult:
+    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False) -> commandResult:
         """Run one command and wait for it to end. Only an SSH console can.
 
         Args:
             command (str): Command to run.
             timeout (float): Time limit in seconds, or None for no limit. Defaults to 60.
+            on_output (callable): Called with "stdout" or "stderr" and the bytes, as they come.
+                The result then holds no output.
+            end_command (bool): If True, a command that is not waited for to its end is ended on
+                the box too. Defaults to False.
 
         Returns:
             commandResult: The exit code, output and errors of the command.

@@ -34,6 +34,7 @@ import os
 import socket
 import struct
 import subprocess
+import sys
 import termios
 import threading
 
@@ -41,6 +42,9 @@ import paramiko
 
 USERNAME = "tester"
 PASSWORD = "secret"
+# Gives a program the terminal on its standard input as its own, so that Ctrl-C reaches it.
+WITH_TERMINAL = [sys.executable, "-S", "-c", "import fcntl, os, sys, termios; "
+                 "fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"]
 
 
 def readUntil(stream, marker: bytes, timeout: float = 10) -> bytes:
@@ -134,15 +138,19 @@ class socksServer(tcpServer):
 class sshSession(paramiko.ServerInterface):
     """Runs commands and shells for real, as this user."""
 
-    def __init__(self, stopping, home, path):
+    def __init__(self, stopping, home, path, users, logins):
         self._stopping = stopping
         self._home = home
         self._path = path
+        self._users = users
+        self._logins = logins
         self._sizes = {}
         self._terminals = {}
 
     def check_auth_password(self, username, password):
-        good = (username, password) == (USERNAME, PASSWORD)
+        good = username in self._users and password == PASSWORD
+        if good:
+            self._logins.append(username)
         return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED
 
     def get_allowed_auths(self, username):
@@ -169,7 +177,7 @@ class sshSession(paramiko.ServerInterface):
         environment = {**os.environ, "PATH": self._path} if self._path else None
         try:
             process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                       stderr=subprocess.PIPE, cwd=self._home, env=environment)
+                                       stderr=subprocess.PIPE, cwd=self._home, env=environment, start_new_session=True)
         except FileNotFoundError:
             return  # The test is over, and its home folder gone.
         threading.Thread(target=self._give, args=(process, channel, given), daemon=True).start()
@@ -227,7 +235,7 @@ class sshSession(paramiko.ServerInterface):
         near, far = os.openpty()
         self._terminals[channel.get_id()] = near
         self._resize(near, *self._sizes[channel.get_id()])
-        process = subprocess.Popen(["sh"], stdin=far, stdout=far, stderr=far, start_new_session=True)
+        process = subprocess.Popen([*WITH_TERMINAL, "sh"], stdin=far, stdout=far, stderr=far, start_new_session=True)
         os.close(far)
         threading.Thread(target=self._fromTerminal, args=(near, channel), daemon=True).start()
         threading.Thread(target=self._toTerminal, args=(near, channel, process), daemon=True).start()
@@ -263,12 +271,15 @@ class sshServer(tcpServer):
     Args:
         home (str): Folder that commands start in.
         path (str): Folders to find programs in, as for a shell.
+        users (list): Names that may log in. The names that did are in logins.
     """
 
-    def __init__(self, *hostKeys, home=None, path=None, **options):
+    def __init__(self, *hostKeys, home=None, path=None, users=(USERNAME,), **options):
         self._hostKeys = hostKeys
         self._home = home
         self._path = path
+        self._users = users
+        self.logins = []
         self._options = options
         self._stopping = threading.Event()
         self._transports = []
@@ -280,7 +291,8 @@ class sshServer(tcpServer):
         for key in self._hostKeys:
             transport.add_server_key(key)
         try:
-            transport.start_server(server=sshSession(self._stopping, self._home, self._path))
+            transport.start_server(server=sshSession(self._stopping, self._home, self._path,
+                                                      self._users, self.logins))
         except (paramiko.SSHException, EOFError, OSError):
             pass  # A client that refuses the host key leaves here.
 
