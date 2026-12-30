@@ -81,6 +81,14 @@ xts raft run ls -l "/opt/my folder"
 
 Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds. What it still writes in that time is passed on.
 
+`--tty` gives the command a terminal, of the size of yours, or 80 by 24 if you have none. Many programs hold their output back until they end unless it goes to a terminal, so use this to see each line as it is written:
+
+```bash
+xts raft run --tty ./my-test
+```
+
+Output and errors then come as one, on standard output (in `stdout` with `--json`), and each line ends with a carriage return and a line feed. Nothing can be typed to the command. For that, use `console`.
+
 If the connection drops, nothing can tell the box. The command goes on there until it next writes output, and one that writes none goes on to its end.
 
 ### console

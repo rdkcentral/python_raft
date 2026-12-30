@@ -198,6 +198,7 @@ class sshSession(paramiko.ServerInterface):
         self._logins = logins
         self._keys = keys
         self._sizes = {}
+        self._kinds = {}
         self._terminals = {}
 
     def check_auth_password(self, username, password):
@@ -236,6 +237,10 @@ class sshSession(paramiko.ServerInterface):
             channel.get_transport().close()
             return
         environment = {**os.environ, "PATH": self._path} if self._path else None
+        if channel.get_id() in self._sizes:
+            environment = {**(environment or os.environ), "TERM": self._kinds[channel.get_id()]}
+            self._runInTerminal(channel, ["/bin/sh", "-c", command], cwd=self._home, env=environment)
+            return
         try:
             process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                        stderr=subprocess.PIPE, cwd=self._home, env=environment, start_new_session=True)
@@ -281,6 +286,7 @@ class sshSession(paramiko.ServerInterface):
 
     def check_channel_pty_request(self, channel, term, width, height, *_):
         self._sizes[channel.get_id()] = (width, height)
+        self._kinds[channel.get_id()] = os.fsdecode(term)
         return True
 
     def check_channel_window_change_request(self, channel, width, height, *_):
@@ -292,23 +298,30 @@ class sshSession(paramiko.ServerInterface):
         fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
 
     def check_channel_shell_request(self, channel):
+        self._runInTerminal(channel, ["sh"])
+        return True
+
+    def _runInTerminal(self, channel, command, **options):
         near, far = os.openpty()
         self._terminals[channel.get_id()] = near
         self._resize(near, *self._sizes[channel.get_id()])
-        process = subprocess.Popen([*WITH_TERMINAL, "sh"], stdin=far, stdout=far, stderr=far, start_new_session=True)
+        process = subprocess.Popen([*WITH_TERMINAL, *command], stdin=far, stdout=far, stderr=far, start_new_session=True, **options)
         os.close(far)
-        threading.Thread(target=self._fromTerminal, args=(near, channel), daemon=True).start()
+        threading.Thread(target=self._fromTerminal, args=(near, channel, process), daemon=True).start()
         threading.Thread(target=self._toTerminal, args=(near, channel, process), daemon=True).start()
-        return True
 
     @staticmethod
-    def _fromTerminal(near, channel):
+    def _fromTerminal(near, channel, process):
         try:
             while data := os.read(near, 65536):
-                channel.sendall(data)
+                # macOS shows a Ctrl-D, which ends the input. A box with Linux does not.
+                channel.sendall(data.replace(b"^D\b\b", b""))
         except (OSError, EOFError):  # Linux reports the end of a terminal as an error.
             pass
+        code = process.wait()
         try:
+            if code >= 0:
+                channel.send_exit_status(code)
             channel.close()
         except (OSError, EOFError):
             pass  # The client has gone.

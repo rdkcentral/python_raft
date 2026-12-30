@@ -323,7 +323,7 @@ All consoles implement `consoleInterface` (abstract base class):
 class consoleInterface(ABC):
     def open(self, raise_on_error=False) -> bool   # True: raises consoleOpenError with the reason
     def close(self) -> bool
-    def run(self, command, timeout=60, on_output=None, end_command=False) -> commandResult  # SSH only
+    def run(self, command, timeout=60, on_output=None, end_command=False, terminal=None) -> commandResult  # SSH only
     def attach(self, columns=80, rows=24, term="xterm") -> consoleStream
     def copy_to(self, local, remote, changed_only=False, timeout=None, progress=None) -> list    # SSH only
     def copy_from(self, remote, local, changed_only=False, timeout=None, progress=None) -> list  # SSH only
@@ -336,7 +336,8 @@ class consoleInterface(ABC):
 
 `commandResult` has `exit_code`, `stdout` and `stderr`. `run` raises `consoleTimeoutError` when the
 command does not finish in time. `on_output(name, data)` gets the output as it comes, and
-`end_command` ends a command on the box that is not waited for to its end. `consoleStream` carries raw bytes: `read(timeout=None)`,
+`end_command` ends a command on the box that is not waited for to its end. `terminal=(columns, rows, type)`
+gives it a terminal. `consoleStream` carries raw bytes: `read(timeout=None)`,
 `write(data)`, `resize(columns, rows)` (SSH only) and `close()`. `copy_to` and `copy_from` take a
 file or a folder, need no SFTP server, and raise `consoleError` when a copy fails. See
 [Command Modules](docs/modules/command_modules.md).

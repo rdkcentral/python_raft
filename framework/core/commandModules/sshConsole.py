@@ -55,6 +55,9 @@ START_TIMEOUT = 2
 # Seconds without output after which no more is waited for, once a command has been ended.
 QUIET_TIME = 2
 
+# What Ctrl-D sends: a command that reads its terminal finds the end of the input.
+END_OF_INPUT = b"\x04"
+
 # Says which process the command is, and becomes it. The command is given as $0.
 START_COMMAND = 'echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
 # Asks the process $1 and all that it started to end, and makes them if they have not after 2
@@ -263,11 +266,12 @@ class sshConsole(consoleInterface):
             transport = self.console.get_transport()
         return transport
 
-    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False) -> commandResult:
+    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False,
+            terminal: tuple = None) -> commandResult:
         """Run one command on its own channel and wait for it to end.
 
-        The connection is opened if it is not open, and stays open. The command has no terminal
-        and nothing to read. The interactive shell that write() uses is not touched.
+        The connection is opened if it is not open, and stays open. The command has nothing to
+        read, and no terminal unless told. The interactive shell that write() uses is not touched.
 
         Args:
             command (str): Command to run.
@@ -278,6 +282,9 @@ class sshConsole(consoleInterface):
             end_command (bool): If True, a command that is not waited for to its end, as when the
                 time runs out or Ctrl-C is pressed, is ended on the box too, with all it started.
                 What it still writes is passed on. That needs the connection. Defaults to False.
+            terminal (tuple): Columns, rows and type of a terminal to give the command, such as
+                (80, 24, "xterm"). Its output and errors then come as one, as output, with the
+                line ends of a terminal. Defaults to none.
 
         Returns:
             commandResult: The exit code, output and errors of the command.
@@ -318,7 +325,10 @@ class sshConsole(consoleInterface):
 
         def work(channel):
             nonlocal pid
-            channel.shutdown_write()
+            if terminal:
+                channel.sendall(END_OF_INPUT)
+            else:
+                channel.shutdown_write()
             # What comes before the marker is from the files a shell reads as it starts.
             held = b""
             while data := channel.recv(65536):
@@ -361,7 +371,7 @@ class sshConsole(consoleInterface):
 
         def execute():
             try:
-                return self._execute(sent, work, timeout, name=command, steady=steady,
+                return self._execute(sent, work, timeout, name=command, steady=steady, terminal=terminal,
                                      on_errors=on_output and (lambda data: give("stderr", data)),
                                      on_stop=stop if end_command else None)
             except BaseException:
@@ -397,7 +407,7 @@ class sshConsole(consoleInterface):
         self.log.error(f"[{command}] could not be ended on {self.address} - {reason}")
 
     def _execute(self, command: str | bytes, work, timeout: float, name: str = None, on_errors=None,
-                 on_stop=None, steady: steadyWork = None) -> tuple:
+                 on_stop=None, steady: steadyWork = None, terminal: tuple = None) -> tuple:
         """Run a command on its own channel, and do some work with the channel meanwhile.
 
         Args:
@@ -412,6 +422,7 @@ class sshConsole(consoleInterface):
                 another thread and before the channel is closed. It is given an event, which is
                 set when all output has been read.
             steady (steadyWork): What can tell this to stop.
+            terminal (tuple): Columns, rows and type of a terminal for the command, or None.
 
         Returns:
             tuple: The exit code, what the work returned, and the errors of the command.
@@ -459,6 +470,9 @@ class sshConsole(consoleInterface):
                 timer.start()
             if steady:
                 steady.stopWith(stop)
+            if terminal:
+                columns, rows, kind = terminal
+                channel.get_pty(kind, columns, rows)
             channel.exec_command(command)
             # Read beside the output: a command blocks when either one fills up.
             errorReader = threading.Thread(target=readErrors, daemon=True)

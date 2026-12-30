@@ -331,6 +331,18 @@ def plural(count: int, name: str) -> str:
     return f"{count} {name}{'' if count == 1 else 's'}"
 
 
+def callersTerminal(out: screen) -> tuple:
+    """Return the size and type of the terminal this runs in, or of a usual one."""
+    size = 80, 24
+    for each in (out.output, out.errors, 0):
+        # Through xts only standard input is the terminal.
+        with contextlib.suppress(OSError):
+            columns, rows = os.get_terminal_size(each)
+            size = columns or 80, rows or 24
+            break
+    return *size, os.environ.get("TERM") or "xterm"
+
+
 def run(args, target: box, out: screen) -> dict:
     """Run a command on the box, and pass on its output and exit code."""
     from framework.core.commandModules.consoleInterface import consoleTimeoutError
@@ -341,7 +353,8 @@ def run(args, target: box, out: screen) -> dict:
     command = words[0] if len(words) == 1 else shlex.join(words)
     session = target.shell()
     try:
-        result = session.run(command, timeout=args.timeout, on_output=None if args.json else out.show, end_command=True)
+        result = session.run(command, timeout=args.timeout, on_output=None if args.json else out.show, end_command=True,
+                             terminal=callersTerminal(out) if args.tty else None)
     except consoleTimeoutError as e:
         raise failure(str(e), TIMED_OUT, stdout=e.stdout, stderr=e.stderr) from None
     given = {"stdout": result.stdout, "stderr": result.stderr}
@@ -598,6 +611,9 @@ More words are one command, and reach it as they are here: ls "/my folder".
 Exits with the exit code of the command, or 255 if it could not be run, 124 if the time ran
 out and 130 after Ctrl-C. The last two end the command on the box, and pass on what it still
 writes.""")
+    each.add_argument("--tty", action="store_true",
+                      help="give the command a terminal: programs then show each line as they write it, "
+                           "and errors come with the output")
     each.add_argument("--timeout", type=seconds, metavar="SECONDS", help="time limit, or else none")
     each.add_argument("words", nargs=argparse.REMAINDER, metavar="command", help="command to run, with its arguments")
     each = add(console, epilog="""\

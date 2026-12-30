@@ -257,18 +257,27 @@ class TestRun(boxTestCase):
     LAST_WORDS = "trap 'echo saved; echo bad >&2; exit 3' INT TERM; echo started; sleep 300 & wait"
 
     def test_what_a_command_writes_as_it_is_ended_is_passed_on(self):
-        for number in (signal.SIGINT, signal.SIGTERM):
-            with self.subTest(number=number):
-                process = self.start([*BOX, "run", "--config", self.config(), self.LAST_WORDS])
-                self.assertIn(b"started", process.stdout.readline())
-                process.send_signal(number)
-                self.assertEqual(process.communicate(timeout=LIMIT), (b"saved\n", b"bad\nraft: interrupted\n"))
-                self.assertEqual(process.returncode, 128 + number)
+        for options, output, errors in (([], b"saved\n", b"bad\n"), (["--tty"], b"saved\r\nbad\r\n", b"")):
+            for number in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(options, number=number):
+                    process = self.start([*BOX, "run", "--config", self.config(), *options, self.LAST_WORDS])
+                    self.assertIn(b"started", process.stdout.readline())
+                    process.send_signal(number)
+                    self.assertEqual(process.communicate(timeout=LIMIT), (output, errors + b"raft: interrupted\n"))
+                    self.assertEqual(process.returncode, 128 + number)
 
     def test_what_it_writes_after_its_time_ran_out_is_in_the_json(self):
         code, output, _ = self.raft("run", "--json", "--timeout", "2", self.LAST_WORDS)
         result = json.loads(output)
         self.assertEqual((code, result["stdout"], result["stderr"]), (124, "started\nsaved\n", "bad\n"))
+
+    def test_terminal_for_the_command(self):
+        command = "test -t 0 && test -t 1 && test -t 2 && stty size; echo bad >&2; exit 3"
+        self.assertEqual(self.raft("run", "--tty", command), (3, "24 80\r\nbad\r\n", ""))
+        self.assertEqual(self.raft("run", command), (3, "", "bad\n"))
+        person = terminal(self, [*BOX, "run", "--config", self.config(), "--tty", command], columns=91, rows=33)
+        self.assertEqual(person.wait(), 3)
+        person.expect(b"33 91")
 
     def test_command_ends_when_its_time_runs_out(self):
         self.assertIn("did not finish within 2", self.fails(
