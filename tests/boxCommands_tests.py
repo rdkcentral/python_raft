@@ -32,6 +32,7 @@
 #
 # These need xts 2.1 or later, on the PATH or in ~/.local/bin. It is given a home folder of its own.
 
+import contextlib
 import fcntl
 import json
 import os
@@ -460,6 +461,20 @@ class terminal:
         return self.process.returncode
 
 
+class listener(tcpServer):
+    """A Telnet console that says nothing, and may take nothing either."""
+
+    def __init__(self, takes=True):
+        self.takes = takes
+        self.given = b""
+        super().__init__()
+
+    def handle(self, connection):
+        with contextlib.suppress(OSError):
+            while self.takes and (data := connection.recv(65536)):
+                self.given += data
+
+
 class TestConsole(boxTestCase):
 
     LEAVE = b"\x1d."
@@ -550,21 +565,40 @@ class TestConsole(boxTestCase):
         person.type(self.LEAVE)
         self.assertEqual(person.wait(), 0)
 
+    def line(self, **options):
+        """Give the box a second console, which only listens."""
+        line = listener(**options)
+        self.addCleanup(line.stop)
+        self.device["consoles"].append({"line": {"type": "telnet", "ip": "127.0.0.1", "port": line.port}})
+        return line
+
+    def test_large_input_waits_for_a_slow_console(self):
+        self.line(takes=False)
+        process = self.start([*BOX, "console", "--config", self.config(), "line"], stdin=subprocess.PIPE)
+        given, size = process.stdin.fileno(), 0
+        os.set_blocking(given, False)
+        while size < 60_000_000 and select.select([], [given], [], 5)[1]:
+            size += os.write(given, bytes(65536))
+        # What it holds, and what the system does on the way.
+        self.assertLess(size, 30_000_000)
+        process.terminate()
+        self.assertEqual(process.wait(LIMIT), 128 + signal.SIGTERM)
+
     def test_leaving_a_console_that_takes_nothing_more(self):
-        silent = tcpServer.__new__(tcpServer)
-        silent.handle = lambda connection: None
-        silent.__init__()
-        self.addCleanup(silent.stop)
-        self.device["consoles"].append({"line": {"type": "telnet", "ip": "127.0.0.1", "port": silent.port}})
+        self.line(takes=False)
         person = self.join("line")
         flags = fcntl.fcntl(person.near, fcntl.F_GETFL)
         fcntl.fcntl(person.near, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        for _ in range(3000):
+        person.expect(b"\n")
+        deadline = time.monotonic() + LIMIT
+        # Until it says that it does not keep any more.
+        while not select.select([person.near], [], [], 0)[0] and time.monotonic() < deadline:
             try:
                 person.type(b"x" * 4000)
             except BlockingIOError:
                 time.sleep(0.001)
         fcntl.fcntl(person.near, fcntl.F_SETFL, flags)
+        person.expect(b"\a")
         person.type(self.LEAVE)
         self.assertEqual(person.wait(), 0)
 
