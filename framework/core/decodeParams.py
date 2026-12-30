@@ -38,6 +38,24 @@ import argparse
 import yaml
 import os
 
+def flattenConfig(config:dict) -> dict:
+    """Puts what is in each section of a configuration at the top level.
+
+    Args:
+        config (dict): Configuration as read, such as with globalConfig and rackConfig.
+
+    Returns:
+        dict: The content of the sections, such as includes, local and rack1.
+    """
+    keyDictionary = {}
+    for key, val in config.items():
+        if isinstance(val, dict):
+            for k, v in val.items():
+                keyDictionary[k] = v
+        else:
+            keyDictionary[key] = val
+    return keyDictionary
+
 class decodeParams():
     """Decodes the input arguments and sets the slot details
     """
@@ -141,12 +159,4 @@ class decodeParams():
         with open(configFile) as inputFile:
             inputFile.seek(0, os.SEEK_SET)
             config = yaml.full_load(inputFile)
-        
-        keyDictionary = {}
-        for key, val in config.items():
-            if isinstance(val, dict):
-                for k, v in val.items():
-                    keyDictionary[k] = v 
-            else:
-                keyDictionary[key] = val
-        return keyDictionary
+        return flattenConfig(config)

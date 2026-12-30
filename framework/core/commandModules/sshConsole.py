@@ -31,6 +31,8 @@
 
 import os
 import paramiko
+import secrets
+import shlex
 import socket
 import threading
 import time
@@ -45,6 +47,56 @@ from paramiko import SSHClient
 
 # Seconds to wait for each step through a proxy, and for the box to open a terminal.
 CONNECT_TIMEOUT = 30
+# Seconds to wait for the box to end a command.
+END_TIMEOUT = 15
+
+# Says which process the command is, and becomes it. The command is given as $0.
+START_COMMAND = 'echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
+# Asks the process $1 and all that it started to end, and makes them if they have not after 2
+# seconds. They are found by their parents: with dropbear their process group is its own too.
+END_COMMAND = '''
+all=" $1 "
+parents() {
+    if [ -r /proc/self/stat ]; then
+        for each in /proc/[0-9]*/stat; do
+            read -r line < "$each" && set -- ${line##*) } && echo "${line%% *} $2"
+        done
+    else
+        ps -A -o pid= -o ppid=
+    fi 2>/dev/null
+}
+find_more() {
+    table=$(parents)
+    more=1
+    while [ "$more" ]; do
+        more=
+        while read -r child parent; do
+            case "$all" in *" $child "*) continue;; esac
+            case "$all" in *" $parent "*) all="$all$child "; more=1;; esac
+        done <<END
+$table
+END
+    done
+}
+alive() {
+    for each in $all; do kill -0 "$each" 2>/dev/null && return 0; done
+    return 1
+}
+for signal in INT TERM KILL; do
+    find_more
+    kill -$signal $all 2>/dev/null
+    sleep 0.1 2>/dev/null  # Some boxes take only whole seconds.
+    for second in 1 2; do
+        alive || exit 0
+        sleep 1
+    done
+done
+! alive
+'''
+
+
+class _outputRefused(Exception):
+    """What was given the output of a command raised an error."""
 
 
 def _closeChannel(channel: paramiko.Channel) -> None:
@@ -121,12 +173,14 @@ class sshConsole(consoleInterface):
         self.full_output = ""
         self.is_open = False
 
-    def open(self, raise_on_error: bool = False) -> bool:
+    def open(self, raise_on_error: bool = False, timeout: float = None) -> bool:
         """Open the SSH session.
 
         Args:
             raise_on_error (bool): If True, raises consoleOpenError with the reason when the
                 session cannot be opened. Defaults to False, which logs it.
+            timeout (float): Time limit in seconds for each step: to connect, for the box to
+                greet, and to log in. Defaults to the limits of the system and of paramiko.
 
         Returns:
             bool: True if the session opened, False otherwise.
@@ -140,7 +194,9 @@ class sshConsole(consoleInterface):
                 knownKeys.load(os.path.expanduser(self.known_hosts))
                 options["transport_factory"] = self._transportForKnownKeys
             if self.proxy:
-                options["sock"] = openProxySocket(self.proxy, self.address, self.port, CONNECT_TIMEOUT)
+                options["sock"] = openProxySocket(self.proxy, self.address, self.port, timeout or CONNECT_TIMEOUT)
+            if timeout is not None:
+                options.update(timeout=timeout, banner_timeout=timeout, auth_timeout=timeout)
 
             # Prepare password (convert None to empty string for password-less auth)
             password = self.password or ''
@@ -202,7 +258,7 @@ class sshConsole(consoleInterface):
             transport = self.console.get_transport()
         return transport
 
-    def run(self, command: str, timeout: float = 60) -> commandResult:
+    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False) -> commandResult:
         """Run one command on its own channel and wait for it to end.
 
         The connection is opened if it is not open, and stays open. The command has no terminal
@@ -211,6 +267,12 @@ class sshConsole(consoleInterface):
         Args:
             command (str): Command to run.
             timeout (float): Time limit in seconds, or None for no limit. Defaults to 60.
+            on_output (callable): Called with "stdout" or "stderr" and the bytes, as they come,
+                from more than one thread but one call at a time. The result then holds no output.
+                If it raises, the wait is given up and run() raises the same.
+            end_command (bool): If True, a command that is not waited for to its end, as when the
+                time runs out or Ctrl-C is pressed, is ended on the box too, with all it started.
+                That needs the connection. Defaults to False.
 
         Returns:
             commandResult: The exit code, output and errors of the command.
@@ -218,26 +280,83 @@ class sshConsole(consoleInterface):
         Raises:
             consoleOpenError: The connection could not be opened.
             consoleTimeoutError: The command did not finish in time. It holds the output so far.
-                The command may still be running on the box.
+                Without end_command, the command may still be running on the box.
             consoleError: The connection was lost, or the box refused to run the command.
         """
         output = []
+        outputLock = threading.Lock()
+        marker = secrets.token_hex(16).encode() if end_command else None
+        pid = None
+        refusals = []
+
+        def give(name, data):
+            with outputLock:
+                try:
+                    on_output(name, data)
+                except Exception as e:
+                    refusals.append(e)
+                    raise _outputRefused() from e
+
+        def take(data):
+            if data and on_output:
+                give("stdout", data)
+            elif data:
+                output.append(data)
 
         def work(channel):
+            nonlocal pid
             channel.shutdown_write()
+            # What comes before the marker is from the files a shell reads as it starts.
+            held = b""
             while data := channel.recv(65536):
-                output.append(data)
+                if marker and pid is None:
+                    held += data
+                    before, found, after = held.partition(marker + b" ")
+                    number, ended, rest = after.partition(b"\n")
+                    if not ended:
+                        continue
+                    pid, held, data = int(number), b"", before + rest
+                take(data)
+            take(held)
 
         def text():
             return b"".join(output).decode("utf-8", errors="replace")
 
+        sent = command
+        if marker:
+            sent = f"sh -c {shlex.quote(START_COMMAND.format(marker=marker.decode()))} {shlex.quote(command)}"
         try:
-            exitCode, _, errors = self._execute(command, work, timeout)
-        except consoleTimeoutError as e:
-            raise consoleTimeoutError(str(e), text(), e.stderr) from None
+            exitCode, _, errors = self._execute(sent, work, timeout, name=command,
+                                                on_errors=on_output and (lambda data: give("stderr", data)))
+        except BaseException as e:
+            if pid:
+                self._endCommand(command, pid)
+            if isinstance(e, _outputRefused):
+                raise refusals[0] from None
+            if isinstance(e, consoleTimeoutError):
+                raise consoleTimeoutError(str(e), text(), e.stderr) from None
+            raise
         return commandResult(exitCode, text(), errors)
 
-    def _execute(self, command: str | bytes, work, timeout: float) -> tuple:
+    def _endCommand(self, command: str, pid: int) -> None:
+        """End a command that is running on the box. A failure is logged."""
+        def wait(channel):
+            channel.shutdown_write()
+            channel.recv(1)  # The end of its output, of which it has none.
+
+        reason = "it is still running"
+        try:
+            transport = self.console.get_transport()
+            if transport is None or not transport.is_active():
+                raise consoleError("the connection was lost")
+            exitCode, _, _ = self._execute(f"sh -c {shlex.quote(END_COMMAND)} sh {pid}", wait, END_TIMEOUT)
+            if exitCode == 0:
+                return
+        except consoleError as e:
+            reason = str(e)
+        self.log.error(f"[{command}] could not be ended on {self.address} - {reason}")
+
+    def _execute(self, command: str | bytes, work, timeout: float, name: str = None, on_errors=None) -> tuple:
         """Run a command on its own channel, and do some work with the channel meanwhile.
 
         Args:
@@ -245,6 +364,9 @@ class sshConsole(consoleInterface):
             work (callable): Given the channel. It writes the input of the command and reads its
                 output, until that ends.
             timeout (float): Time limit in seconds, or None for no limit.
+            name (str): What to call the command in messages. Defaults to the command.
+            on_errors (callable): Called with the bytes of the errors as they come, on another
+                thread, in place of returning them. What it raises is raised here.
 
         Returns:
             tuple: The exit code, what the work returned, and the errors of the command.
@@ -256,14 +378,20 @@ class sshConsole(consoleInterface):
         expired = threading.Event()
         started = time.monotonic()
         errors = []
+        failures = []
+        name = name or command
         channel = timer = errorReader = None
 
         def text():
             return b"".join(errors).decode("utf-8", errors="replace")
 
         def readErrors():
-            while data := channel.recv_stderr(65536):
-                errors.append(data)
+            try:
+                while data := channel.recv_stderr(65536):
+                    (on_errors or errors.append)(data)
+            except Exception as e:
+                failures.append(e)
+                _closeChannel(channel)
 
         def expire():
             expired.set()
@@ -282,13 +410,15 @@ class sshConsole(consoleInterface):
             errorReader.start()
             result = work(channel)
             errorReader.join()
+            if failures:
+                raise failures[0]
             exitCode = channel.recv_exit_status()
             if exitCode == -1 and not channel.eof_received and not expired.is_set():
-                raise consoleError(f"The SSH connection to {self.address} was lost while running [{command}]")
+                raise consoleError(f"The SSH connection to {self.address} was lost while running [{name}]")
         except (paramiko.SSHException, OSError, EOFError) as e:
             late = timeout is not None and time.monotonic() >= started + timeout
             if not expired.is_set() and not late:
-                raise consoleError(f"Failed to run [{command}] on {self.address} - {e}") from e
+                raise consoleError(f"Failed to run [{name}] on {self.address} - {e}") from e
             expired.set()
         finally:
             if timer:
@@ -298,7 +428,7 @@ class sshConsole(consoleInterface):
             if errorReader:
                 errorReader.join()
         if expired.is_set():
-            raise consoleTimeoutError(f"[{command}] did not finish within {timeout} seconds", stderr=text())
+            raise consoleTimeoutError(f"[{name}] did not finish within {timeout} seconds", stderr=text())
         return exitCode, result, text()
 
     def copy_to(self, local: str, remote: str, changed_only: bool = False, timeout: float = None,

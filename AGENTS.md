@@ -15,6 +15,9 @@ python_raft is a Python 3.10+ test-automation framework for engineering-level de
 - Video capture and OCR
 - Two test harness styles: `testController` (custom lifecycle) and `RAFTUnitTestCase` (stdlib `unittest`)
 
+To work a box without writing a test, use the xts commands in
+[Work a Box from the Command Line](docs/xts_commands.md).
+
 Repository: `rdkcentral/python_raft`, default branch `develop`.
 
 **Companion briefs (same format, designed to be used together):**
@@ -80,6 +83,12 @@ python_raft/
       hdmicecModules/         # CEC-client, remote-cec-client, virtual-cec-client
       avSyncModules/          # SyncONE2 serial driver
       audioAmplifier/         # Audio amplifier controller
+    tools/
+      box.py                  # Works a box from the command line, for xts/raft.xts
+      terminal.py             # Joins a terminal to a console, for box.py
+  xts/
+    raft.xts                  # xts commands: run, console, copy, power, key, reboot, restart, setup
+    raft.sh                   # Runs box.py with the Python environment
   examples/
     code/
       example_ssh.py          # testController example
@@ -314,7 +323,7 @@ All consoles implement `consoleInterface` (abstract base class):
 class consoleInterface(ABC):
     def open(self, raise_on_error=False) -> bool   # True: raises consoleOpenError with the reason
     def close(self) -> bool
-    def run(self, command, timeout=60) -> commandResult          # SSH only
+    def run(self, command, timeout=60, on_output=None, end_command=False) -> commandResult  # SSH only
     def attach(self, columns=80, rows=24, term="xterm") -> consoleStream
     def copy_to(self, local, remote, changed_only=False, timeout=None, progress=None) -> list    # SSH only
     def copy_from(self, remote, local, changed_only=False, timeout=None, progress=None) -> list  # SSH only
@@ -326,7 +335,8 @@ class consoleInterface(ABC):
 ```
 
 `commandResult` has `exit_code`, `stdout` and `stderr`. `run` raises `consoleTimeoutError` when the
-command does not finish in time. `consoleStream` carries raw bytes: `read(timeout=None)`,
+command does not finish in time. `on_output(name, data)` gets the output as it comes, and
+`end_command` ends a command on the box that is not waited for to its end. `consoleStream` carries raw bytes: `read(timeout=None)`,
 `write(data)`, `resize(columns, rows)` (SSH only) and `close()`. `copy_to` and `copy_from` take a
 file or a folder, need no SFTP server, and raise `consoleError` when a copy fails. See
 [Command Modules](docs/modules/command_modules.md).

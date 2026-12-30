@@ -17,6 +17,7 @@ The RAFT framework provides a flexible environment for engineering-level device 
     * [Running Your First Test](#running-your-first-test)
     * [How it works?](#how-it-works)
     * [The Logs](#the-logs)
+    * [Working a Box from the Command Line](#working-a-box-from-the-command-line)
   * [Documentation](#documentation)
   * [Contributing](#contributing)
   * [License](#license)
@@ -102,9 +103,23 @@ The summary files in this directory show the results of all tests that ran.
 
 *If multiple instances of our test class had been created they would each get a `test-<index>.log` and corresponding `.csv`, with all their results being collated into the summary files.*
 
+### Working a Box from the Command Line
+
+With [xts](https://github.com/rdkcentral/xts_core) 2.1 or later, a box in a rack config can be worked with no Python to write:
+
+```bash
+xts alias add xts/raft.xts --name raft
+xts raft setup
+export RAFT_CONFIG=examples/configs/getting_started_rack_config.yml
+xts raft run uname -a
+xts raft console
+```
+
+There are commands to copy files, press keys, work the power, reboot the box and restart a service too. See [Work a Box from the Command Line](docs/xts_commands.md).
 
 ## Documentation
 
+- [Work a box from the command line](docs/xts_commands.md)
 - [Module documentation](docs/modules/interfaces.md)
 
 ## Contributing

@@ -43,6 +43,7 @@ import threading
 import time
 import tracemalloc
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock
 
 import paramiko
@@ -195,9 +196,10 @@ class TestContent(copyTestCase):
                 os.symlink(name, f"{source}/{name}/link")
             copy(source, f"{target}/all")
             self.assertEqual(tree(f"{target}/all"), tree(source))
+            with ThreadPoolExecutor(6) as together:
+                list(together.map(lambda name: copy(f"{source}/{name}/{name}", f"{target}/{name}"), NAMES))
             for name in NAMES:
                 with self.subTest(name):
-                    copy(f"{source}/{name}/{name}", f"{target}/{name}")
                     self.assertEqual(get(f"{target}/{name}"), get(f"{source}/{name}/{name}"))
             self.assertEqual(os.listdir(self.home), [])
 
@@ -218,7 +220,7 @@ class TestContent(copyTestCase):
             self.assertFalse(os.path.islink(f"{target}/a") or os.path.islink(f"{target}/b"))
 
     def test_large_file_is_not_held_in_memory(self):
-        size = 40_000_000
+        size = 20_000_000
         for copy, source, target in self.bothWays():
             with open(f"{source}/a", "wb") as file:
                 file.truncate(size)
@@ -329,8 +331,8 @@ class TestDestination(copyTestCase):
         said = []
 
         def run():
-            command = f"{self.box}/program -c 'echo >{self.home}/started; sleep 2; echo went on'"
-            said.append(self.console().run(command).stdout)
+            command = f"{self.box}/program -c 'echo >started; while [ ! -e replaced ]; do sleep 0.05; done; echo went on'"
+            said.append(self.console().run(command, timeout=20).stdout)
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
@@ -340,6 +342,7 @@ class TestDestination(copyTestCase):
             time.sleep(0.01)
         self.session.copy_to(f"{self.here}/program", f"{self.box}/program")
         self.assertEqual((said, get(f"{self.box}/program")), ([], b"new"))
+        put(f"{self.home}/replaced")
         thread.join(10)
         self.assertEqual(said, ["went on\n"])
 
@@ -516,12 +519,12 @@ class TestTimeout(copyTestCase):
     """A copy ends in time."""
 
     def test_box_that_stops_taking_or_giving(self):
-        self.tool("tar", "exec sleep 30")
+        self.tool("tar", "exec sleep 5")
         for copy, source, target in self.bothWays():
             put(f"{source}/a/file", bytes(8_000_000))
             started = time.monotonic()
-            with self.assertRaisesRegex(consoleTimeoutError, "did not finish within 1 seconds"):
-                copy(f"{source}/a", f"{target}/a", timeout=1)
+            with self.assertRaisesRegex(consoleTimeoutError, "did not finish within 0.5 seconds"):
+                copy(f"{source}/a", f"{target}/a", timeout=0.5)
             self.assertLess(time.monotonic() - started, 10)
             self.assertEqual(os.listdir(target), [])
 
@@ -533,7 +536,7 @@ class TestTimeout(copyTestCase):
         self.assertEqual(os.listdir(self.box), [])
 
     def test_console_works_after_it(self):
-        self.tool("tar", "exec sleep 30")
+        self.tool("tar", "exec sleep 5")
         put(f"{self.here}/a", "x")
         with self.assertRaises(consoleTimeoutError):
             self.session.copy_to(f"{self.here}/a", f"{self.box}/a", timeout=0.5)

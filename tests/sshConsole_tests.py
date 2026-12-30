@@ -31,11 +31,13 @@
 
 import logging
 import os
+import signal
 import sys
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import suppress
 from unittest.mock import Mock, patch
 
 import paramiko
@@ -45,7 +47,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 from framework.core.commandModules.consoleInterface import (consoleError, consoleOpenError,
                                                             consoleTimeoutError)
 from framework.core.commandModules.sshConsole import sshConsole
-from tests.consoleTestServers import PASSWORD, USERNAME, readUntil, socksServer, sshServer
+from tests.consoleTestServers import PASSWORD, USERNAME, readUntil, socksServer, sshServer, tcpServer
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 OTHER_KEY = paramiko.ECDSAKey.generate()
@@ -99,7 +101,7 @@ class TestRun(sshTestCase):
     def test_timeout_raises_with_the_output_so_far(self):
         started = time.monotonic()
         with self.assertRaises(consoleTimeoutError) as caught:
-            self.session.run("echo begun; echo bad >&2; exec sleep 30", timeout=1)
+            self.session.run("echo begun; echo bad >&2; exec sleep 5", timeout=1)
         self.assertLess(time.monotonic() - started, 5)
         self.assertEqual((caught.exception.stdout, caught.exception.stderr), ("begun\n", "bad\n"))
         self.assertIn("did not finish within 1 seconds", str(caught.exception))
@@ -119,7 +121,7 @@ class TestRun(sshTestCase):
             return channels[-1]
 
         with patch.object(transport, "open_session", remember), self.assertRaises(consoleTimeoutError):
-            self.session.run("exec sleep 30", timeout=0.5)
+            self.session.run("exec sleep 5", timeout=0.5)
         self.assertEqual([each.closed for each in channels], [True])
         self.assertEqual(self.session.run("echo again").stdout, "again\n")
         self.assertIs(self.session.console.get_transport(), transport)
@@ -141,6 +143,75 @@ class TestRun(sshTestCase):
     def test_failure_to_connect_raises(self):
         with self.assertRaises(consoleOpenError):
             self.console(self.server, password="wrong").run("true")
+
+
+class TestRunWithOutputAsItComes(sshTestCase):
+    """run() can hand on the output, and end a command that it does not wait for."""
+
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = home.name
+        self.session = self.console(self.startServer(home=self.home))
+
+    def pid(self):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with suppress(OSError, ValueError), open(f"{self.home}/pid", encoding="utf-8") as file:
+                return int(file.read())
+            time.sleep(0.05)
+        self.fail("The command did not start")
+
+    def assertEnds(self, pid):
+        deadline = time.monotonic() + 10
+        with self.assertRaises(ProcessLookupError):
+            while time.monotonic() < deadline:
+                os.kill(pid, 0)
+                time.sleep(0.05)
+
+    def test_output_is_handed_on_while_the_command_runs(self):
+        heard = threading.Event()
+        given = []
+
+        def hear(name, data):
+            given.append((name, data))
+            with open(f"{self.home}/{name}", "w", encoding="utf-8"):
+                heard.set()
+
+        result = self.session.run("echo out; while [ ! -e stdout ]; do sleep 0.1; done; echo err >&2", on_output=hear, timeout=20)
+        self.assertEqual(given, [("stdout", b"out\n"), ("stderr", b"err\n")])
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (0, "", ""))
+
+    def test_error_in_what_hears_the_output_ends_the_wait(self):
+        for command in ("yes", "yes >&2"):
+            with self.subTest(command), self.assertRaisesRegex(OSError, "enough"):
+                self.session.run(command, on_output=Mock(side_effect=OSError("enough")), timeout=20)
+
+    def test_result_is_the_same_when_the_command_is_to_be_ended(self):
+        result = self.session.run("printf 'a\nb'; echo \"it's\" >&2; exit 3", end_command=True)
+        self.assertEqual((result.exit_code, result.stdout, result.stderr), (3, "a\nb", "it's\n"))
+
+    def test_command_and_what_it_started_end_when_the_time_runs_out(self):
+        with self.assertRaises(consoleTimeoutError) as caught:
+            self.session.run("echo begun; sh -c 'echo $$ > pid; exec sleep 300'; echo more", timeout=2, end_command=True)
+        self.assertEqual(caught.exception.stdout, "begun\n")
+        self.assertIn("[echo begun", str(caught.exception))
+        self.assertEnds(self.pid())
+
+    def test_command_that_ignores_the_request_is_made_to_end(self):
+        with self.assertRaises(consoleTimeoutError):
+            self.session.run("trap '' INT TERM; echo $$ > pid; while :; do sleep 1; done", timeout=1, end_command=True)
+        self.assertEnds(self.pid())
+
+    def test_command_that_cannot_be_ended_is_logged(self):
+        def lose(name, data):
+            self.session.console.get_transport().close()
+            raise OSError("lost")
+
+        with self.assertRaises(OSError):
+            self.session.run("echo $$ > pid; echo begun; exec sleep 300", on_output=lose, end_command=True, timeout=20)
+        self.assertIn("could not be ended", self.session.log.error.call_args.args[0])
+        os.kill(self.pid(), signal.SIGKILL)
 
 
 class TestAttach(sshTestCase):
@@ -281,6 +352,19 @@ class TestOpen(sshTestCase):
     def test_refused_login_raises_when_asked(self):
         with self.assertRaisesRegex(consoleOpenError, "Authentication failed"):
             self.console(self.startServer(), password="wrong").open(raise_on_error=True)
+
+
+    def test_box_that_does_not_greet_is_given_up_in_time(self):
+        class silentServer(tcpServer):
+            def handle(self, connection):
+                pass
+
+        server = silentServer()
+        self.addCleanup(server.stop)
+        started = time.monotonic()
+        with self.assertRaises(consoleOpenError):
+            self.console(server).open(raise_on_error=True, timeout=1)
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class TestProxy(sshTestCase):

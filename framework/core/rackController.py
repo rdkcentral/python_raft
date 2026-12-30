@@ -269,8 +269,6 @@ class rackSlot(configDecoderClass):
 
 class rack(configDecoderClass):
 
-    slot = []
-
     def __init__(self, log=None):
         """Initialize the rack.
 
@@ -280,6 +278,7 @@ class rack(configDecoderClass):
         if ( log == None ):
             log = logModule("rack")
         self.log = log
+        self.slot = []
         super().__init__()
 
     def addSlot( self, rackSlot ):
@@ -327,7 +326,6 @@ class rack(configDecoderClass):
         return None
        
 class rackController:
-    racks = []
     description = ""
 
     def decodeRackConfig( self, rackConfig ):
@@ -362,6 +360,7 @@ class rackController:
             config: Configuration.
         """
         self.log = logModule( "rackController" )
+        self.racks = []
         #self.log.setLevel( self.log.DEBUG )
 
         # Setup our new rack

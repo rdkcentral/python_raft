@@ -2,3 +2,4 @@ framework/plugins/
 .lastlogin
 __pycache__
 code/logs
+installation/VENV/

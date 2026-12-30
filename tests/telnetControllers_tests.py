@@ -37,6 +37,7 @@ from unittest.mock import Mock
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 
+from framework.core.powerModules.apcAos import powerApcAos
 from framework.core.powerModules.olimex import powerOlimex
 from framework.core.powerModules.SLP import powerSLP
 from framework.core.remoteControllerModules.olimex import remoteOlimex
@@ -50,6 +51,7 @@ class controller(tcpServer):
     def __init__(self, answer, *prompts):
         self.answer = answer
         self.prompts = prompts
+        self.ready = b""
         self.connections = 0
         self.said = []
         super().__init__()
@@ -60,6 +62,7 @@ class controller(tcpServer):
             for prompt in self.prompts:
                 connection.sendall(prompt)
                 self.said.append(given.readline().strip())
+            connection.sendall(self.ready)
             for line in given:
                 if line.strip():
                     self.said.append(line.strip())
@@ -99,6 +102,15 @@ class TestControllers(unittest.TestCase):
         box = self.box(b"Command successful\r\n", b"Username: ", b"Password: ")
         self.assertTrue(powerSLP(Mock(), "127.0.0.1", "admin", "secret", "A1", box.port).powerOff())
         self.check(box, b"admin", b"secret", b"OFF A1")
+
+    def test_apc_power_fails_when_the_switch_refuses(self):
+        for answer, result in ((b"E000: Success\r\napc>", True), (b"E102: Parameter Error\r\napc>", False)):
+            with self.subTest(answer):
+                box = self.box(answer, b"User Name :", b"Password  :")
+                switch = powerApcAos(Mock(), "127.0.0.1", "admin", "secret", box.port, 3)
+                box.ready = b"\r\napc>"
+                self.assertEqual(switch.powerOn(), result)
+                self.check(box, b"admin", b"secret", b"olOn 3")
 
     def test_olimex_remote(self):
         box = self.box(b"(OK)")

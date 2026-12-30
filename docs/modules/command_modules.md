@@ -28,7 +28,10 @@ with session.attach(columns=100, rows=30) as stream:
     screen = stream.read(timeout=5)
 ```
 
-* `run` raises `consoleTimeoutError`, which holds the output so far, when the command does not finish in time. It is also a `TimeoutError`. The command may still be running on the device.
+* `run` raises `consoleTimeoutError`, which holds the output so far, when the command does not finish in time. It is also a `TimeoutError`. The command may still be running on the device, unless `end_command=True` was given.
+* `run(command, on_output=...)` calls `on_output("stdout" or "stderr", data)` with the bytes as they come, one call at a time but from more than one thread. The result then holds no output. If it raises, `run` stops waiting and raises the same.
+* `run(command, end_command=True)` ends the command on the device, with all that it started, when `run` stops waiting for it: at the time limit, at Ctrl-C, or when `on_output` raises. That needs the connection.
+* `open` on an SSH console takes a `timeout` in seconds for each step of connecting and logging in.
 * `run` and `attach` open an SSH connection that is not open. Each uses its own channel, so the shell behind `write` is not disturbed.
 * `read` on a stream returns empty bytes once the stream has ended, and raises `TimeoutError` when nothing came in time.
 * One thread may read a stream while another writes, and any thread may close it.
