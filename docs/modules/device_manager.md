@@ -63,7 +63,7 @@
    dut = my_device_manager.getDevice("dut")
 
    ssh_session = dut.getConsoleSession("ssh")  
-   ssh_session.send("ls -l")  # Send a command over SSH
+   ssh_session.write("ls -l")  # Send a command over SSH
 
    dut.powerControl.powerOff() # Power off the device
    ```
