@@ -127,7 +127,7 @@ class consoleClass():
                 log.error("Telnet console config has not been provided a [username]")
             if not password:
                 log.error("Telnet console config has not been provided a [password]")
-            self.session = telnet(log, "",
+            self.session = telnet(log, logPath,
                                   address,
                                   username,
                                   password,

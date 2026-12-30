@@ -49,9 +49,6 @@ class TestConsoleConfig(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.workspace = folder.name + "/"
-        # The session log of a telnet console goes to the current folder.
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(self.workspace)
 
     def session(self, **config):
         return consoleClass(Mock(), self.workspace, {"default": config}).session
@@ -82,6 +79,16 @@ class TestConsoleConfig(unittest.TestCase):
 
     def test_telnet_without_a_proxy(self):
         self.assertIsNone(self.telnet().proxy)
+
+    def test_telnet_session_log_is_in_the_log_folder(self):
+        self.assertEqual(self.telnet().sessionLogFile, self.workspace + "session.log")
+
+    def test_telnet_keeps_what_a_serial_console_logged(self):
+        with open(self.workspace + "session.log", "w", encoding="utf-8") as log:
+            log.write("booting")
+        self.telnet()
+        with open(self.workspace + "session.log", encoding="utf-8") as log:
+            self.assertEqual(log.read(), "booting")
 
     def test_serial_settings(self):
         port = self.serial(dataBits=7, parity="Odd", stopBits=2, flowControl="rtscts")
