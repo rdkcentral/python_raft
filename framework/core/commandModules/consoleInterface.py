@@ -180,6 +180,42 @@ class consoleInterface(metaclass=ABCMeta):
         """
         raise NotImplementedError(f'{type(self).__name__} cannot be attached to')
 
+    def copy_to(self, local: str, remote: str, changed_only: bool = False, timeout: float = None,
+                progress=None) -> list:
+        """Copy a file or a folder to the box. Only an SSH console can.
+
+        Args:
+            local (str): File or folder to copy.
+            remote (str): What it is to be on the box, or, with "/" at the end, the folder to put
+                it in.
+            changed_only (bool): If True, a file with the same content is not sent again.
+                Defaults to False.
+            timeout (float): Time limit in seconds. Defaults to no limit.
+            progress (callable): Called with the bytes copied so far and the bytes in all.
+
+        Returns:
+            list: The paths on the box of the files that were sent.
+        """
+        raise NotImplementedError(f'{type(self).__name__} cannot copy files: use an SSH console')
+
+    def copy_from(self, remote: str, local: str, changed_only: bool = False, timeout: float = None,
+                  progress=None) -> list:
+        """Copy a file or a folder from the box. Only an SSH console can.
+
+        Args:
+            remote (str): File or folder on the box.
+            local (str): What it is to be here, or, with "/" at the end, the folder to put it in.
+            changed_only (bool): If True, a file with the same content is not fetched again.
+                Defaults to False.
+            timeout (float): Time limit in seconds. Defaults to no limit.
+            progress (callable): Called with the bytes copied so far and the bytes in all, which
+                is None for a folder.
+
+        Returns:
+            list: The paths here of the files that were written.
+        """
+        raise NotImplementedError(f'{type(self).__name__} cannot copy files: use an SSH console')
+
     def waitForPrompt(self, prompt:str=None, timeout:int=10) -> bool:
         """Wait for a specific prompt to appear in the console.
         

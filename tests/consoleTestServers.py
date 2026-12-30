@@ -134,8 +134,10 @@ class socksServer(tcpServer):
 class sshSession(paramiko.ServerInterface):
     """Runs commands and shells for real, as this user."""
 
-    def __init__(self, stopping):
+    def __init__(self, stopping, home, path):
         self._stopping = stopping
+        self._home = home
+        self._path = path
         self._sizes = {}
         self._terminals = {}
 
@@ -158,36 +160,55 @@ class sshSession(paramiko.ServerInterface):
         return True
 
     def _run(self, channel, command):
-        # The end of the input comes after the client has the answer to its request, so
+        # The input, or its end, comes after the client has the answer to its request, so
         # nothing below can overtake that answer.
-        given = b""
-        while data := channel.recv(65536):
-            given += data
+        given = channel.recv(65536)
         if command == b"drop the connection":
             channel.get_transport().close()
             return
-        process = subprocess.Popen(["sh", "-c", command], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        with process:
-            process.stdin.write(given)
+        environment = {**os.environ, "PATH": self._path} if self._path else None
+        try:
+            process = subprocess.Popen(["/bin/sh", "-c", command], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, cwd=self._home, env=environment)
+        except FileNotFoundError:
+            return  # The test is over, and its home folder gone.
+        threading.Thread(target=self._give, args=(process, channel, given), daemon=True).start()
+        errors = threading.Thread(target=self._send, daemon=True,
+                                  args=(process, process.stderr, channel.sendall_stderr))
+        errors.start()
+        self._send(process, process.stdout, channel.sendall)
+        errors.join()
+        code = process.wait()
+        process.stdout.close()
+        process.stderr.close()
+        try:
+            if code >= 0:
+                channel.send_exit_status(code)
+            channel.shutdown_write()
+            channel.close()
+        except (paramiko.SSHException, OSError, EOFError):
+            pass  # The client has gone.
+
+    @staticmethod
+    def _give(process, channel, given):
+        try:
+            while given:
+                process.stdin.write(given)
+                process.stdin.flush()
+                given = channel.recv(65536)
+        except OSError:
+            pass  # The command ended without reading it all.
+        try:
             process.stdin.close()
-            errors = threading.Thread(target=self._send, daemon=True,
-                                      args=(process, process.stderr, channel.sendall_stderr))
-            errors.start()
-            self._send(process, process.stdout, channel.sendall)
-            errors.join()
-            code = process.wait()
-        if code >= 0:
-            channel.send_exit_status(code)
-        channel.shutdown_write()
-        channel.close()
+        except OSError:
+            pass
 
     @staticmethod
     def _send(process, source, send):
         try:
             while data := source.read1(65536):
                 send(data)
-        except OSError:
+        except (OSError, EOFError):
             process.kill()
 
     def check_channel_pty_request(self, channel, term, width, height, *_):
@@ -217,9 +238,12 @@ class sshSession(paramiko.ServerInterface):
         try:
             while data := os.read(near, 65536):
                 channel.sendall(data)
-        except OSError:  # Linux reports the end of a terminal as an error.
+        except (OSError, EOFError):  # Linux reports the end of a terminal as an error.
             pass
-        channel.close()
+        try:
+            channel.close()
+        except (OSError, EOFError):
+            pass  # The client has gone.
 
     @staticmethod
     def _toTerminal(near, channel, process):
@@ -234,10 +258,17 @@ class sshSession(paramiko.ServerInterface):
 
 
 class sshServer(tcpServer):
-    """An SSH server with the given host keys."""
+    """An SSH server with the given host keys, and no SFTP.
 
-    def __init__(self, *hostKeys, **options):
+    Args:
+        home (str): Folder that commands start in.
+        path (str): Folders to find programs in, as for a shell.
+    """
+
+    def __init__(self, *hostKeys, home=None, path=None, **options):
         self._hostKeys = hostKeys
+        self._home = home
+        self._path = path
         self._options = options
         self._stopping = threading.Event()
         self._transports = []
@@ -249,7 +280,7 @@ class sshServer(tcpServer):
         for key in self._hostKeys:
             transport.add_server_key(key)
         try:
-            transport.start_server(server=sshSession(self._stopping))
+            transport.start_server(server=sshSession(self._stopping, self._home, self._path))
         except (paramiko.SSHException, EOFError, OSError):
             pass  # A client that refuses the host key leaves here.
 

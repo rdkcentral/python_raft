@@ -59,6 +59,7 @@ python_raft/
         telnetClass.py        # Telnet via telnetlib
         consoleStream.py      # Raw byte stream returned by attach()
         proxySocket.py        # Connections through a SOCKS5 proxy
+        sshCopy.py            # Copies of files and folders over SSH
       powerModules/
         none.py               # No-op power
         hs100.py              # TP-Link HS100
@@ -315,6 +316,8 @@ class consoleInterface(ABC):
     def close(self) -> bool
     def run(self, command, timeout=60) -> commandResult          # SSH only
     def attach(self, columns=80, rows=24, term="xterm") -> consoleStream
+    def copy_to(self, local, remote, changed_only=False, timeout=None, progress=None) -> list    # SSH only
+    def copy_from(self, remote, local, changed_only=False, timeout=None, progress=None) -> list  # SSH only
     def read_until(self, value: str, timeout: int = 10) -> str
     def read_all(self) -> str
     def write(self, message: list|str, lineFeed="\n", wait_for_prompt=False) -> bool
@@ -324,7 +327,8 @@ class consoleInterface(ABC):
 
 `commandResult` has `exit_code`, `stdout` and `stderr`. `run` raises `consoleTimeoutError` when the
 command does not finish in time. `consoleStream` carries raw bytes: `read(timeout=None)`,
-`write(data)`, `resize(columns, rows)` (SSH only) and `close()`. See
+`write(data)`, `resize(columns, rows)` (SSH only) and `close()`. `copy_to` and `copy_from` take a
+file or a folder, need no SFTP server, and raise `consoleError` when a copy fails. See
 [Command Modules](docs/modules/command_modules.md).
 
 ### 4.1 SSH (`sshConsole`)
