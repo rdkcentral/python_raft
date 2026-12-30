@@ -35,10 +35,12 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from contextlib import suppress
+from unittest.mock import Mock, patch
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 
+from framework.core.commandModules import telnetClass
 from framework.core.commandModules.consoleInterface import consoleOpenError
 from framework.core.commandModules.telnetClass import telnet, telnetDecoder
 from tests.consoleTestServers import readUntil, socksServer, tcpServer
@@ -55,7 +57,9 @@ class telnetServer(tcpServer):
         super().__init__()
 
     def handle(self, connection):
-        connection.settimeout(10)
+        # The test can be over, and the connection closed, before this runs.
+        with suppress(OSError):
+            connection.settimeout(10)
         self._made.put(connection)
 
     def connection(self):
@@ -65,7 +69,10 @@ class telnetServer(tcpServer):
 def receive(connection, count):
     data = b""
     while len(data) < count:
-        data += connection.recv(count - len(data))
+        more = connection.recv(count - len(data))
+        if not more:
+            raise AssertionError(f"The connection ended after {data!r}")
+        data += more
     return data
 
 
@@ -213,6 +220,29 @@ class TestOpen(telnetTestCase):
     def test_attach_raises_the_reason(self):
         with self.assertRaisesRegex(consoleOpenError, "refused"):
             self.console(port=self.closedPort()).attach()
+
+    def test_failure_to_connect_leaves_it_closed(self):
+        console = self.console()
+        with patch.object(telnetClass.telnetlib, "Telnet", side_effect=TimeoutError):
+            self.assertFalse(console.open())
+            self.assertFalse(console.is_open)
+            self.assertFalse(console.write("x"))
+        console.close()
+
+    def test_failure_after_an_earlier_connection_leaves_it_closed(self):
+        console = self.console()
+        console.open()
+        with patch.object(telnetClass.telnetlib, "Telnet", side_effect=TimeoutError):
+            console.open()
+        self.assertFalse(console.is_open)
+
+    def test_write_uses_the_connection_that_connect_made(self):
+        console = self.console()
+        self.assertTrue(console.connect())
+        console.write("hello")
+        self.assertEqual(receive(self.server.connection(), 7), b"hello\r\n")
+        console.disconnect()
+        self.assertFalse(console.is_open)
 
     def test_password_is_not_logged(self):
         console = self.console(username="root", password="secret")

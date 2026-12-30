@@ -347,15 +347,12 @@ class telnet(consoleInterface):
             prompts["username_prompt"] = self._usernamePrompt
         if self._passwordPrompt:
             prompts["password_prompt"] = self._passwordPrompt
-        connected = self.connect(**prompts, raise_on_error=raise_on_error)
-        self.is_open = True
-        return connected
+        return self.connect(**prompts, raise_on_error=raise_on_error)
 
     def close(self) -> bool:
         """Close the telnet session.
         """
         self.disconnect()
-        self.is_open = False
 
     def attach(self, columns: int = 80, rows: int = 24, term: str = "xterm") -> telnetStream:
         """Join the telnet connection as raw bytes, without telnet's own commands.
@@ -407,16 +404,18 @@ class telnet(consoleInterface):
         Returns:
             bool: True if session opened successfully.
         """
+        self.tn = None
+        self.is_open = False
         if raise_on_error:
             try:
                 self.tn = self._openConnection()
+                self.is_open = True
                 if self._login(username_prompt, password_prompt):
                     return True
                 reason = "it did not ask for the username and password"
             except (OSError, ValueError, EOFError) as e:
                 reason = e
-            if self.tn:
-                self.tn.close()
+            self.disconnect()
             raise self._openError(reason)
         try :
             self.log.info("Host IP : [{}]".format(self.host))
@@ -427,6 +426,8 @@ class telnet(consoleInterface):
         except socket.gaierror:
             self.log.error("telnet.connect() socket.gaierror")
             return False
+        # Open even if the login below fails: a box that is logged in already asks for nothing.
+        self.is_open = True
         return self._login(username_prompt, password_prompt)
 
     def _login(self, username_prompt: str, password_prompt: str) -> bool:
@@ -455,7 +456,9 @@ class telnet(consoleInterface):
         Returns:
             bool: True if session closed successfully.
         """
-        self.tn.close()
+        if self.tn:
+            self.tn.close()
+        self.is_open = False
         return True
 
     def read_until(self,value: str, timeout: int = 10) -> str:
@@ -495,6 +498,8 @@ class telnet(consoleInterface):
         """
         if not self.is_open:
             self.open()
+            if not self.is_open:
+                return False
         if wait_for_prompt:
             if not self.waitForPrompt():
                 return False
