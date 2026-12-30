@@ -479,6 +479,11 @@ class sshConsole(consoleInterface):
         def expire():
             expired.set()
             stop()
+            if steady:
+                steady.lateWith(timedOut())
+
+        def timedOut():
+            return consoleTimeoutError(f"[{name}] did not finish within {timeout} seconds", stderr=text())
 
         try:
             channel = transport.open_session(timeout=timeout)
@@ -519,7 +524,7 @@ class sshConsole(consoleInterface):
             if errorReader:
                 errorReader.join()
         if expired.is_set():
-            raise consoleTimeoutError(f"[{name}] did not finish within {timeout} seconds", stderr=text())
+            raise timedOut()
         return exitCode, result, text()
 
     def copy_to(self, local: str, remote: str, changed_only: bool = False, timeout: float = None,

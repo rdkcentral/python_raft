@@ -291,6 +291,14 @@ class TestRun(boxTestCase):
         self.assertEqual((process.wait(LIMIT), process.stderr.read()), (128 + signal.SIGPIPE, b""))
         self.assertFalse(isRunning(int(get(f"{self.home}/pid"))))
 
+    def test_time_runs_out_when_nobody_reads_the_output(self):
+        for options in ({}, {"stderr": subprocess.STDOUT}):
+            with self.subTest(options):
+                process = self.start([*BOX, "run", "--config", self.config(), "--timeout", "2",
+                                      "sh -c 'echo $$ > pid; exec yes'"], **options)
+                self.assertEqual(process.wait(LIMIT), 124)
+                self.assertFalse(isRunning(int(get(f"{self.home}/pid"))))
+
     def test_command_ended_by_a_signal_is_a_failure(self):
         self.assertIn("was ended on the box", self.fails("run", "kill -9 0", code=255))
 

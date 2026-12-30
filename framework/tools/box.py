@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import select
 import shlex
 import signal
 import sys
@@ -50,6 +51,8 @@ sys.path[0] = ROOT
 
 # Seconds to wait for a console to open.
 OPEN_TIMEOUT = 30
+# Seconds to wait for room for the last message.
+LAST_WAIT = 2
 # Exit codes besides those of a command run on the box: as ssh, timeout and shells give.
 RUN_FAILED = 255
 TIMED_OUT = 124
@@ -142,6 +145,13 @@ class screen:
         descriptor = self.output if name == "stdout" else self.errors
         while data:
             data = data[os.write(descriptor, data):]
+
+    def showLast(self, text: str) -> None:
+        """Write to standard error, unless nobody reads it: that must not keep the program from ending."""
+        data = text.encode(errors="replace")
+        while data and select.select([], [self.errors], [], LAST_WAIT)[1]:
+            # As much as a pipe with room takes without a wait.
+            data = data[os.write(self.errors, data[:select.PIPE_BUF]):]
 
     def hide(self, text: str) -> str:
         """Take what is secret out of a text."""
@@ -764,7 +774,7 @@ def main() -> int:
         if asJson:
             out.show("stdout", (json.dumps(result) + "\n").encode())
         if message:
-            out.show("stderr", f"raft: {message}\n".encode(errors="replace"))
+            out.showLast(f"raft: {message}\n")
     return code
 
 

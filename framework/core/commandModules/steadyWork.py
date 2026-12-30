@@ -55,6 +55,7 @@ class steadyWork:
         self._stopped = threading.Event()
         self._lock = threading.Lock()
         self._stop = None
+        self._late = None
 
     def do(self, work, limit: float):
         """Do the work, and return what it returns or raise what it raises.
@@ -66,8 +67,6 @@ class steadyWork:
             work (callable): The work.
             limit (float): Seconds to wait for the work, from when what was running is stopped.
         """
-        if threading.current_thread() is not threading.main_thread():
-            return work()  # No signal raises here.
         outcome = {}
         done = threading.Event()
 
@@ -83,10 +82,13 @@ class steadyWork:
             threading.Thread(target=doAll, daemon=True).start()
             # Not in one wait: a system may give the signal to another thread, which wakes no one.
             while not done.wait(WAKE_INTERVAL):
-                pass
+                if self._late and time.monotonic() > self._late[1] + limit:
+                    break
         except BaseException:
             self._stopAndWait(done, limit)
             raise
+        if not done.is_set():
+            raise self._late[0]
         if "error" in outcome:
             raise outcome["error"]
         return outcome["result"]
@@ -129,6 +131,14 @@ class steadyWork:
             self._stop = stop
         if stop:
             self.check()
+
+    def lateWith(self, error: Exception) -> None:
+        """Say that the time has run out and what was running is stopped.
+
+        The work then has as long as after an interruption. If it is not over by then, as when it
+        waits for someone to take its output, the wait for it is given up with this error.
+        """
+        self._late = error, time.monotonic()
 
     def check(self) -> None:
         """Raise workStopped if the work was told to stop."""

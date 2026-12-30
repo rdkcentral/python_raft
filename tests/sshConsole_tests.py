@@ -203,6 +203,15 @@ class TestRunWithOutputAsItComes(sshTestCase):
         self.assertIn("[echo begun", str(caught.exception))
         self.assertEnds(self.pid())
 
+    def test_time_runs_out_while_the_output_is_not_taken(self):
+        taken = threading.Event()
+        self.addCleanup(taken.set)
+        started = time.monotonic()
+        with self.assertRaises(consoleTimeoutError):
+            self.session.run("echo $$ > pid; exec yes", on_output=lambda *_: taken.wait(60), end_command=True, timeout=1)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEnds(self.pid())
+
     def test_command_that_ignores_the_request_is_made_to_end(self):
         with self.assertRaises(consoleTimeoutError):
             self.session.run("trap '' INT TERM; echo $$ > pid; while :; do sleep 1; done", timeout=1, end_command=True)
