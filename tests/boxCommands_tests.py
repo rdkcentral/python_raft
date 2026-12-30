@@ -572,6 +572,13 @@ class TestConsole(boxTestCase):
         self.device["consoles"].append({"line": {"type": "telnet", "ip": "127.0.0.1", "port": line.port}})
         return line
 
+    def test_what_is_typed_just_before_leaving_is_sent(self):
+        line = self.line()
+        person = self.join("line")
+        person.type(b"hello\r" + self.LEAVE)
+        self.assertEqual(person.wait(), 0)
+        waitFor(lambda: b"hello\r" in line.given, "what was typed")
+
     def test_large_input_waits_for_a_slow_console(self):
         self.line(takes=False)
         process = self.start([*BOX, "console", "--config", self.config(), "line"], stdin=subprocess.PIPE)

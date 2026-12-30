@@ -48,6 +48,8 @@ LEAVE_WAIT = 1
 FIRST_ANSWER = 10
 # Bytes to hold for a console that takes them slowly.
 HOLD = 1 << 20
+# Seconds to wait for it to take the last of them, when the person leaves.
+LAST_WAIT = 2
 SILENCE = 2
 
 
@@ -172,6 +174,12 @@ class consoleTerminal:
             if select.select([], [self._screen], [], 0)[1]:
                 writeAll(self._screen, b"\a")
 
+    def _sendRest(self) -> None:
+        """Wait a little for the console to take what is held."""
+        end = time.monotonic() + LAST_WAIT
+        while self._held and time.monotonic() < end and not self._ended.wait(0.01):
+            pass
+
     def _wakeWait(self, *_) -> None:
         with suppress(OSError):  # Full: it is awake already.
             os.write(self._wake, b"x")
@@ -201,10 +209,11 @@ class consoleTerminal:
                     if not data:
                         return True  # The terminal was closed.
                     send, left = leave.feed(data)
-                    if left:
-                        return True
                     if send:
                         self._putTyped(send)
+                    if left:
+                        self._sendRest()
+                        return True
                 elif not woken:
                     self._putTyped(leave.giveUp())
             return False
