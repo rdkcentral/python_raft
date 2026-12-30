@@ -29,11 +29,61 @@
 #*   **
 #/* ******************************************************************************
 
+import os
 import paramiko
+import threading
 import time
+from contextlib import suppress
 
-from .consoleInterface import consoleInterface
+from .consoleInterface import (commandResult, consoleError, consoleInterface, consoleOpenError,
+                               consoleTimeoutError)
+from .consoleStream import consoleStream
+from .proxySocket import openProxySocket
 from paramiko import SSHClient
+
+# Seconds to wait for each step through a proxy, and for the box to open a terminal.
+CONNECT_TIMEOUT = 30
+
+
+def _closeChannel(channel: paramiko.Channel) -> None:
+    """Close a channel, also when its connection has gone and the box cannot be told."""
+    with suppress(paramiko.SSHException, OSError, EOFError):
+        channel.close()
+
+
+class sshStream(consoleStream):
+    """Raw bytes to and from a shell with a terminal, on its own SSH channel."""
+
+    def __init__(self, log, channel: paramiko.Channel) -> None:
+        super().__init__(log)
+        self._channel = channel
+        self._channel.settimeout(self.POLL_INTERVAL)
+
+    def resize(self, columns: int, rows: int) -> None:
+        """Tell the box the new size of the terminal.
+
+        Args:
+            columns (int): Width in characters.
+            rows (int): Height in characters.
+
+        Raises:
+            OSError: The stream has ended or is closed.
+        """
+        try:
+            self._channel.resize_pty(width=columns, height=rows)
+        except (paramiko.SSHException, EOFError) as e:
+            raise OSError(f"The console stream has ended - {e}") from e
+
+    def _receive(self, wait: float) -> bytes:
+        self._channel.settimeout(wait)
+        return self._channel.recv(65536)
+
+    def _send(self, data: bytes) -> int:
+        return self._channel.send(data)
+
+    def _release(self) -> None:
+        _closeChannel(self._channel)
+
 
 class sshConsole(consoleInterface):
     """sshConsole is a consoleInterface class to interface with SSH console sessions
@@ -43,19 +93,25 @@ class sshConsole(consoleInterface):
         username (str): Username for logging into the host.
         password (str): Password for logging into the host.
         key (str, optional): Filepath of ssh key to use.
-        known_hosts (str, optional): Filepath of known_hosts file to use.
+        known_hosts (str, optional): Filepath of known_hosts file to use. A host whose key is not
+            in it, or differs, is refused. Without one, any key is accepted.
+        port (int, optional): SSH port of the host. Defaults to 22.
+        prompt (str, optional): Prompt that waitForPrompt looks for.
+        proxy (str, optional): SOCKS5 proxy to connect through, such as socks5h://127.0.0.1:1080.
     """
 
-    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None) -> None:
+    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None, proxy=None) -> None:
         super().__init__(log, prompt)
         self.address = address
         self.username = username
         self.password = password
         self.key = key
         self.port = port
+        self.known_hosts = known_hosts
+        self.proxy = proxy
         self.console = SSHClient()
-        #self.console.load_system_host_keys(known_hosts)
-        self.console.set_missing_host_key_policy(paramiko.MissingHostKeyPolicy())
+        policy = paramiko.RejectPolicy if known_hosts else paramiko.MissingHostKeyPolicy
+        self.console.set_missing_host_key_policy(policy())
         self.buffer = []
         self.stdout = None
         self.type="ssh"
@@ -63,10 +119,27 @@ class sshConsole(consoleInterface):
         self.full_output = ""
         self.is_open = False
 
-    def open(self) -> bool:
+    def open(self, raise_on_error: bool = False) -> bool:
         """Open the SSH session.
+
+        Args:
+            raise_on_error (bool): If True, raises consoleOpenError with the reason when the
+                session cannot be opened. Defaults to False, which logs it.
+
+        Returns:
+            bool: True if the session opened, False otherwise.
         """
         try:
+            options = {}
+            if self.known_hosts:
+                # Read at each open, so that a file changed since the last one counts.
+                knownKeys = self.console.get_host_keys()
+                knownKeys.clear()
+                knownKeys.load(os.path.expanduser(self.known_hosts))
+                options["transport_factory"] = self._transportForKnownKeys
+            if self.proxy:
+                options["sock"] = openProxySocket(self.proxy, self.address, self.port, CONNECT_TIMEOUT)
+
             # Prepare password (convert None to empty string for password-less auth)
             password = self.password or ''
 
@@ -77,7 +150,8 @@ class sshConsole(consoleInterface):
                     username=self.username,
                     password=password,
                     key_filename=self.key,
-                    port=self.port
+                    port=self.port,
+                    **options
                 )
             else:
                 # No key file - use password-only auth (disable automatic key discovery)
@@ -87,16 +161,140 @@ class sshConsole(consoleInterface):
                     password=password,
                     port=self.port,
                     look_for_keys=False,  # Don't try to use SSH keys from ~/.ssh
-                    allow_agent=False     # Don't try to use SSH agent
+                    allow_agent=False,    # Don't try to use SSH agent
+                    **options
                 )
 
             self.is_open = True
             return True
         except Exception as e:
-            self.log.error(f"Failed to open SSH connection - {e}")
             self.is_open = False
+            if raise_on_error:
+                self.console.close()
+                reason = str(e) or type(e).__name__
+                raise consoleOpenError(f"Failed to open SSH connection to {self.address} port {self.port} - {reason}") from e
+            self.log.error(f"Failed to open SSH connection - {e}")
             return False
-        
+
+    def _transportForKnownKeys(self, sock, **options) -> paramiko.Transport:
+        """Make a transport that asks the host for a key of a type known for it."""
+        transport = paramiko.Transport(sock, **options)
+        name = self.address if self.port == 22 else f"[{self.address}]:{self.port}"
+        known = list(self.console.get_host_keys().lookup(name) or ())
+        if "ssh-rsa" in known:
+            # The same key, signed in the ways that current servers still allow. Without these
+            # the host may offer another of its keys, which would look like a changed one.
+            known += ["rsa-sha2-512", "rsa-sha2-256"]
+        security = transport.get_security_options()
+        security.key_types = sorted(security.key_types, key=lambda each: each not in known)
+        return transport
+
+    def _openTransport(self) -> paramiko.Transport:
+        """Return the logged-in connection, opening it if there is none."""
+        transport = self.console.get_transport()
+        if transport is None or not transport.is_authenticated():
+            self.open(raise_on_error=True)
+            transport = self.console.get_transport()
+        return transport
+
+    def run(self, command: str, timeout: float = 60) -> commandResult:
+        """Run one command on its own channel and wait for it to end.
+
+        The connection is opened if it is not open, and stays open. The command has no terminal
+        and nothing to read. The interactive shell that write() uses is not touched.
+
+        Args:
+            command (str): Command to run.
+            timeout (float): Time limit in seconds, or None for no limit. Defaults to 60.
+
+        Returns:
+            commandResult: The exit code, output and errors of the command.
+
+        Raises:
+            consoleOpenError: The connection could not be opened.
+            consoleTimeoutError: The command did not finish in time. It holds the output so far.
+                The command may still be running on the box.
+            consoleError: The connection was lost, or the box refused to run the command.
+        """
+        transport = self._openTransport()
+        expired = threading.Event()
+        started = time.monotonic()
+        output, errors = [], []
+        channel = timer = errorReader = None
+
+        def text(chunks):
+            return b"".join(chunks).decode("utf-8", errors="replace")
+
+        def collect(receive, chunks):
+            while data := receive(65536):
+                chunks.append(data)
+
+        def expire():
+            expired.set()
+            # Ends every wait below, including the one for the box to accept the command.
+            _closeChannel(channel)
+
+        try:
+            channel = transport.open_session(timeout=timeout)
+            if timeout is not None:
+                timer = threading.Timer(max(0, started + timeout - time.monotonic()), expire)
+                timer.daemon = True
+                timer.start()
+            channel.exec_command(command)
+            channel.shutdown_write()
+            # Both are read at once: a command blocks when either one fills up.
+            errorReader = threading.Thread(target=collect, args=(channel.recv_stderr, errors), daemon=True)
+            errorReader.start()
+            collect(channel.recv, output)
+            errorReader.join()
+            exitCode = channel.recv_exit_status()
+            if exitCode == -1 and not channel.eof_received and not expired.is_set():
+                raise consoleError(f"The SSH connection to {self.address} was lost while running [{command}]")
+        except (paramiko.SSHException, OSError, EOFError) as e:
+            late = timeout is not None and time.monotonic() >= started + timeout
+            if not expired.is_set() and not late:
+                raise consoleError(f"Failed to run [{command}] on {self.address} - {e}") from e
+            expired.set()
+        finally:
+            if timer:
+                timer.cancel()
+            if channel:
+                _closeChannel(channel)
+            if errorReader:
+                errorReader.join()
+        if expired.is_set():
+            raise consoleTimeoutError(f"[{command}] did not finish within {timeout} seconds", text(output), text(errors))
+        return commandResult(exitCode, text(output), text(errors))
+
+    def attach(self, columns: int = 80, rows: int = 24, term: str = "xterm") -> sshStream:
+        """Open a shell with a terminal, as raw bytes, on its own channel.
+
+        The connection is opened if it is not open, and stays open when the stream is closed. The
+        interactive shell that write() uses is not touched.
+
+        Args:
+            columns (int): Width of the terminal. Defaults to 80.
+            rows (int): Height of the terminal. Defaults to 24.
+            term (str): Terminal type the box is told. Defaults to "xterm".
+
+        Returns:
+            sshStream: The stream. Close it when done.
+
+        Raises:
+            consoleOpenError: The connection or the shell could not be opened.
+        """
+        transport = self._openTransport()
+        channel = None
+        try:
+            channel = transport.open_session(timeout=CONNECT_TIMEOUT)
+            channel.get_pty(term, columns, rows)
+            channel.invoke_shell()
+        except (paramiko.SSHException, OSError, EOFError) as e:
+            if channel:
+                _closeChannel(channel)
+            raise consoleOpenError(f"Failed to open a shell on {self.address} - {e}") from e
+        return sshStream(self.log, channel)
+
     def close(self) -> bool:
         """Close the SSH session
         """

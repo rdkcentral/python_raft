@@ -30,7 +30,7 @@
 #/* ******************************************************************************
 
 from abc import ABCMeta, abstractmethod
-
+from dataclasses import dataclass
 
 from os import path
 import sys
@@ -38,6 +38,44 @@ MY_PATH = path.realpath(__file__)
 MY_DIR = path.dirname(MY_PATH)
 sys.path.append(path.join(MY_DIR, '../../../'))
 from framework.core.logModule import logModule
+from framework.core.commandModules.consoleStream import consoleStream
+
+
+class consoleError(Exception):
+    """A console could not do what was asked."""
+
+
+class consoleOpenError(consoleError):
+    """A console could not be opened. The message says why."""
+
+
+class consoleTimeoutError(consoleError, TimeoutError):
+    """A command did not finish in time.
+
+    Args:
+        message (str): What happened.
+        stdout (str): What the command had written to its output by then.
+        stderr (str): What the command had written to its errors by then.
+    """
+
+    def __init__(self, message: str, stdout: str = "", stderr: str = "") -> None:
+        super().__init__(message)
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+@dataclass(frozen=True)
+class commandResult:
+    """What a command run on a console gave back.
+
+    Attributes:
+        exit_code (int): Exit code, or -1 if the command ended without one, as on a signal.
+        stdout (str): What the command wrote to its output.
+        stderr (str): What the command wrote to its errors.
+    """
+    exit_code: int
+    stdout: str
+    stderr: str
 
 
 class consoleInterface(metaclass=ABCMeta):
@@ -56,9 +94,13 @@ class consoleInterface(metaclass=ABCMeta):
         self._timeout = new_timeout
 
     @abstractmethod
-    def open(self) -> bool:
+    def open(self, raise_on_error: bool = False) -> bool:
         """Abstract method. Define how to open the console session.
-        
+
+        Args:
+            raise_on_error (bool): If True, raises consoleOpenError with the reason when the
+                console cannot be opened. Defaults to False.
+
         Returns:
             bool: True if the console session opened successfully, False otherwise.
         """
@@ -109,6 +151,34 @@ class consoleInterface(metaclass=ABCMeta):
             bool: True if the message was written successfully, False otherwise.
         """
         raise NotImplementedError('users must define write() to use this base class')
+
+    def run(self, command: str, timeout: float = 60) -> commandResult:
+        """Run one command and wait for it to end. Only an SSH console can.
+
+        Args:
+            command (str): Command to run.
+            timeout (float): Time limit in seconds, or None for no limit. Defaults to 60.
+
+        Returns:
+            commandResult: The exit code, output and errors of the command.
+        """
+        raise NotImplementedError(f'{type(self).__name__} cannot tell how a command ended')
+
+    def attach(self, columns: int = 80, rows: int = 24, term: str = "xterm") -> consoleStream:
+        """Join the console as raw bytes, for a person at a terminal or a program.
+
+        Args:
+            columns (int): Width of the terminal, used by SSH only. Defaults to 80.
+            rows (int): Height of the terminal, used by SSH only. Defaults to 24.
+            term (str): Terminal type, used by SSH only. Defaults to "xterm".
+
+        Returns:
+            consoleStream: The stream. Close it when done.
+
+        Raises:
+            consoleOpenError: The console could not be opened.
+        """
+        raise NotImplementedError(f'{type(self).__name__} cannot be attached to')
 
     def waitForPrompt(self, prompt:str=None, timeout:int=10) -> bool:
         """Wait for a specific prompt to appear in the console.
