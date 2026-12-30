@@ -98,6 +98,11 @@ def isRunning(pid):
     return True
 
 
+def setUpModule():
+    """Let Ctrl-C end programs, which take this over: a shell turns it off for what it runs in the background."""
+    unittest.addModuleCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
+
 class restartingBox(sshServer):
     """An SSH server that can be away for a while."""
 
