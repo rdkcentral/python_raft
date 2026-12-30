@@ -31,6 +31,7 @@
 
 import os
 import paramiko
+import socket
 import threading
 import time
 from contextlib import suppress
@@ -39,6 +40,7 @@ from .consoleInterface import (commandResult, consoleError, consoleInterface, co
                                consoleTimeoutError)
 from .consoleStream import consoleStream
 from .proxySocket import openProxySocket
+from .sshCopy import sshCopy
 from paramiko import SSHClient
 
 # Seconds to wait for each step through a proxy, and for the box to open a terminal.
@@ -165,6 +167,9 @@ class sshConsole(consoleInterface):
                     **options
                 )
 
+            # As other SSH clients do. Without it a copy to a dropbear server is many times slower.
+            self.console.get_transport().sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
             self.is_open = True
             return True
         except Exception as e:
@@ -216,18 +221,49 @@ class sshConsole(consoleInterface):
                 The command may still be running on the box.
             consoleError: The connection was lost, or the box refused to run the command.
         """
+        output = []
+
+        def work(channel):
+            channel.shutdown_write()
+            while data := channel.recv(65536):
+                output.append(data)
+
+        def text():
+            return b"".join(output).decode("utf-8", errors="replace")
+
+        try:
+            exitCode, _, errors = self._execute(command, work, timeout)
+        except consoleTimeoutError as e:
+            raise consoleTimeoutError(str(e), text(), e.stderr) from None
+        return commandResult(exitCode, text(), errors)
+
+    def _execute(self, command: str | bytes, work, timeout: float) -> tuple:
+        """Run a command on its own channel, and do some work with the channel meanwhile.
+
+        Args:
+            command (str|bytes): Command to run.
+            work (callable): Given the channel. It writes the input of the command and reads its
+                output, until that ends.
+            timeout (float): Time limit in seconds, or None for no limit.
+
+        Returns:
+            tuple: The exit code, what the work returned, and the errors of the command.
+
+        Raises:
+            consoleOpenError, consoleTimeoutError, consoleError: As for run().
+        """
         transport = self._openTransport()
         expired = threading.Event()
         started = time.monotonic()
-        output, errors = [], []
+        errors = []
         channel = timer = errorReader = None
 
-        def text(chunks):
-            return b"".join(chunks).decode("utf-8", errors="replace")
+        def text():
+            return b"".join(errors).decode("utf-8", errors="replace")
 
-        def collect(receive, chunks):
-            while data := receive(65536):
-                chunks.append(data)
+        def readErrors():
+            while data := channel.recv_stderr(65536):
+                errors.append(data)
 
         def expire():
             expired.set()
@@ -241,11 +277,10 @@ class sshConsole(consoleInterface):
                 timer.daemon = True
                 timer.start()
             channel.exec_command(command)
-            channel.shutdown_write()
-            # Both are read at once: a command blocks when either one fills up.
-            errorReader = threading.Thread(target=collect, args=(channel.recv_stderr, errors), daemon=True)
+            # Read beside the output: a command blocks when either one fills up.
+            errorReader = threading.Thread(target=readErrors, daemon=True)
             errorReader.start()
-            collect(channel.recv, output)
+            result = work(channel)
             errorReader.join()
             exitCode = channel.recv_exit_status()
             if exitCode == -1 and not channel.eof_received and not expired.is_set():
@@ -263,8 +298,57 @@ class sshConsole(consoleInterface):
             if errorReader:
                 errorReader.join()
         if expired.is_set():
-            raise consoleTimeoutError(f"[{command}] did not finish within {timeout} seconds", text(output), text(errors))
-        return commandResult(exitCode, text(output), text(errors))
+            raise consoleTimeoutError(f"[{command}] did not finish within {timeout} seconds", stderr=text())
+        return exitCode, result, text()
+
+    def copy_to(self, local: str, remote: str, changed_only: bool = False, timeout: float = None,
+                progress=None) -> list:
+        """Copy a file or a folder to the box, over the connection of this console.
+
+        The box needs a shell and tar, as BusyBox has, and no SFTP server. What it does with a
+        destination that exists is in docs/modules/command_modules.md.
+
+        Args:
+            local (str): File or folder to copy.
+            remote (str): What it is to be on the box, or, with "/" at the end, the folder to put
+                it in. One that does not start with "/" is in the home folder.
+            changed_only (bool): If True, a file with the same content, by its checksum, is not
+                sent again. Defaults to False.
+            timeout (float): Time limit in seconds. Defaults to no limit.
+            progress (callable): Called with the bytes copied so far and the bytes in all. If it
+                raises, the copy is given up.
+
+        Returns:
+            list: The paths on the box of the files that were sent.
+
+        Raises:
+            consoleOpenError: The connection could not be opened.
+            consoleTimeoutError: The copy did not finish in time.
+            consoleError: The copy failed. The message says why.
+        """
+        return sshCopy(self, timeout, progress, changed_only).send(local, remote)
+
+    def copy_from(self, remote: str, local: str, changed_only: bool = False, timeout: float = None,
+                  progress=None) -> list:
+        """Copy a file or a folder from the box, over the connection of this console.
+
+        Args:
+            remote (str): File or folder on the box. One that does not start with "/" is in the
+                home folder.
+            local (str): What it is to be here, or, with "/" at the end, the folder to put it in.
+            changed_only (bool): If True, a file with the same content, by its checksum, is not
+                fetched again. Defaults to False.
+            timeout (float): Time limit in seconds. Defaults to no limit.
+            progress (callable): Called with the bytes copied so far and the bytes in all, which
+                is None for a folder. If it raises, the copy is given up.
+
+        Returns:
+            list: The paths here of the files that were written.
+
+        Raises:
+            consoleOpenError, consoleTimeoutError, consoleError: As for copy_to().
+        """
+        return sshCopy(self, timeout, progress, changed_only).fetch(remote, local)
 
     def attach(self, columns: int = 80, rows: int = 24, term: str = "xterm") -> sshStream:
         """Open a shell with a terminal, as raw bytes, on its own channel.
