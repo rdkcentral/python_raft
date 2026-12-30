@@ -54,6 +54,10 @@ OPEN_TIMEOUT = 30
 RUN_FAILED = 255
 TIMED_OUT = 124
 BY_SIGNAL = 128
+# The signals that ask a program to end.
+REQUESTS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
+# Seconds in which more signals are the same request to end: Ctrl-C and xts can each send one.
+SAME_REQUEST = 0.5
 
 # Settings and the environment variable each is taken from when it is not given.
 SETTINGS = {
@@ -432,7 +436,7 @@ def switch(state: str, control, out: screen) -> str:
 @contextlib.contextmanager
 def undisturbed():
     """Put off Ctrl-C and the like, here and in the programs started meanwhile."""
-    before = {each: signal.signal(each, signal.SIG_IGN) for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
+    before = {each: signal.signal(each, signal.SIG_IGN) for each in REQUESTS}
     try:
         yield
     finally:
@@ -592,7 +596,8 @@ Options go before the command. One word is a line for the shell of the box: 'ls 
 More words are one command, and reach it as they are here: ls "/my folder".
 
 Exits with the exit code of the command, or 255 if it could not be run, 124 if the time ran
-out and 130 after Ctrl-C. The last two end the command on the box.""")
+out and 130 after Ctrl-C. The last two end the command on the box, and pass on what it still
+writes.""")
     each.add_argument("--timeout", type=seconds, metavar="SECONDS", help="time limit, or else none")
     each.add_argument("words", nargs=argparse.REMAINDER, metavar="command", help="command to run, with its arguments")
     each = add(console, epilog="""\
@@ -641,12 +646,23 @@ def fillIn(args) -> None:
 
 def handleSignals() -> None:
     """Turn a request to end into an exception, unless it is being ignored, as under nohup."""
-    def end(number, _):
-        raise interrupted(number)
+    last = float("-inf")
 
-    for each in (signal.SIGTERM, signal.SIGHUP):
+    def end(number, _):
+        nonlocal last
+        before, last = last, time.monotonic()
+        if last - before > SAME_REQUEST:
+            raise interrupted(number)
+
+    for each in REQUESTS:
         if signal.getsignal(each) != signal.SIG_IGN:
             signal.signal(each, end)
+
+
+def ignoreSignals() -> None:
+    """Take no more requests to end, as what comes of one is settled."""
+    for each in REQUESTS:
+        signal.signal(each, signal.SIG_IGN)
 
 
 def work(args, out: screen) -> dict:
@@ -695,6 +711,7 @@ def main() -> int:
         # Whoever read the output has gone, as after head.
         return BY_SIGNAL + signal.SIGPIPE
     except KeyboardInterrupt as e:
+        ignoreSignals()
         code, message = BY_SIGNAL + getattr(e, "number", signal.SIGINT), "interrupted"
         if out.lastError and runs:
             message += f": {out.lastError}"
@@ -717,4 +734,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    exitCode = main()
+    ignoreSignals()  # One that comes as Python ends would change the exit code.
+    sys.exit(exitCode)

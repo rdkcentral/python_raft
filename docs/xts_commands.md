@@ -79,7 +79,7 @@ xts raft run 'dmesg | tail -5'
 xts raft run ls -l "/opt/my folder"
 ```
 
-Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds.
+Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds. What it still writes in that time is passed on.
 
 If the connection drops, nothing can tell the box. The command goes on there until it next writes output, and one that writes none goes on to its end.
 
@@ -99,6 +99,8 @@ xts raft copy :/var/log/messages logs/
 ```
 
 Progress shows when standard error is a terminal, which it is with `xts/raft.sh` and not through xts.
+
+A copy that is stopped, by Ctrl-C, a request to end or `--timeout`, first removes what it had written, if the box still answers.
 
 ### power
 

@@ -29,8 +29,8 @@ with session.attach(columns=100, rows=30) as stream:
 ```
 
 * `run` raises `consoleTimeoutError`, which holds the output so far, when the command does not finish in time. It is also a `TimeoutError`. The command may still be running on the device, unless `end_command=True` was given.
-* `run(command, on_output=...)` calls `on_output("stdout" or "stderr", data)` with the bytes as they come, one call at a time but from more than one thread. The result then holds no output. If it raises, `run` stops waiting and raises the same.
-* `run(command, end_command=True)` ends the command on the device, with all that it started, when `run` stops waiting for it: at the time limit, at Ctrl-C, or when `on_output` raises. That needs the connection.
+* `run(command, on_output=...)` calls `on_output("stdout" or "stderr", data)` with the bytes as they come, one call at a time but from other threads than the caller's. The result then holds no output. If it raises, `run` stops waiting and raises the same.
+* `run(command, end_command=True)` ends the command on the device, with all that it started, when `run` stops waiting for it: at the time limit, at Ctrl-C, or when `on_output` raises. What it still writes is kept or handed on, except to an `on_output` that raised. That needs the connection.
 * `open` on an SSH console takes a `timeout` in seconds for each step of connecting and logging in.
 * `run` and `attach` open an SSH connection that is not open. Each uses its own channel, so the shell behind `write` is not disturbed.
 * `read` on a stream returns empty bytes once the stream has ended, and raises `TimeoutError` when nothing came in time.
@@ -59,7 +59,7 @@ Both take a file or a folder, and go over the connection of the console, so its 
 | --- | --- | --- |
 | `changed_only` | Files with the same content on both sides are not copied again | `False` |
 | `timeout` | Time limit for the whole copy, in seconds | No limit |
-| `progress` | Called with the bytes copied and the bytes in all. The second is `None` for a folder from the device. If it raises, the copy is given up | None |
+| `progress` | Called, on another thread, with the bytes copied and the bytes in all. The second is `None` for a folder from the device. If it raises, the copy is given up | None |
 
 *What the device needs:* a shell, `tar`, `chmod`, `mkdir`, `mv`, `rm`, `rmdir`, `ln` and `sync`, and, to copy from it, `find`, `ls` and `cat`. BusyBox has them all. No SFTP server is needed, and none is used if there is one, so a copy does the same on every device. `changed_only` also needs `sha256sum` or `md5sum`, and `ls`: without a checksum program every file is copied.
 

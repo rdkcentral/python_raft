@@ -47,13 +47,18 @@ sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 from framework.core.commandModules.consoleInterface import (consoleError, consoleOpenError,
                                                             consoleTimeoutError)
 from framework.core.commandModules.sshConsole import sshConsole
-from tests.consoleTestServers import PASSWORD, USERNAME, readUntil, socksServer, sshServer, tcpServer
+from tests.consoleTestServers import (PASSWORD, USERNAME, interruptedMessage, letCtrlCIn, pressCtrlC, readUntil,
+                                     socksServer, sshServer, tcpServer)
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 OTHER_KEY = paramiko.ECDSAKey.generate()
 RSA_KEY = paramiko.RSAKey.generate(2048)
 # Refused logins are expected here, and paramiko logs each with a traceback.
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+
+
+def setUpModule():
+    letCtrlCIn()
 
 
 class sshTestCase(unittest.TestCase):
@@ -201,6 +206,40 @@ class TestRunWithOutputAsItComes(sshTestCase):
     def test_command_that_ignores_the_request_is_made_to_end(self):
         with self.assertRaises(consoleTimeoutError):
             self.session.run("trap '' INT TERM; echo $$ > pid; while :; do sleep 1; done", timeout=1, end_command=True)
+        self.assertEnds(self.pid())
+
+    def test_what_a_command_writes_as_it_is_ended_is_kept(self):
+        command = "trap 'echo saved; echo bad >&2; exit' INT TERM; echo begun; sleep 300 & wait"
+        for onOutput in (None, lambda name, data: heard.__setitem__(name, heard[name] + data)):
+            heard = {"stdout": b"", "stderr": b""}
+            with self.subTest(collected=not onOutput):
+                with self.assertRaises(consoleTimeoutError) as caught:
+                    self.session.run(command, timeout=1, end_command=True, on_output=onOutput)
+                if not onOutput:
+                    heard = {name: getattr(caught.exception, name).encode() for name in heard}
+                self.assertEqual(heard, {"stdout": b"begun\nsaved\n", "stderr": b"bad\n"})
+
+    def test_ctrl_c_in_the_middle_of_a_message_to_the_box(self):
+        # What the box is told as it gives this much output is that there is room for more.
+        self.session.open()
+        with interruptedMessage(self.session, 8), self.assertRaises(KeyboardInterrupt):
+            self.session.run("echo $$ > pid; exec yes", end_command=True, timeout=30)
+        self.assertEnds(self.pid())
+        self.assertEqual(self.session.run("echo still here").stdout, "still here\n")
+
+    def test_more_ctrl_c_while_the_command_is_ended(self):
+        endCommand = self.session._endCommand
+
+        def end(*each):
+            pressCtrlC()
+            time.sleep(0.2)
+            pressCtrlC()
+            endCommand(*each)
+            pressCtrlC()
+
+        with patch.object(self.session, "_endCommand", end), self.assertRaises(KeyboardInterrupt):
+            self.session.run("trap '' INT; echo $$ > pid; echo begun; while :; do sleep 1; done",
+                             on_output=lambda *_: pressCtrlC(), end_command=True, timeout=30)
         self.assertEnds(self.pid())
 
     def test_command_that_cannot_be_ended_is_logged(self):

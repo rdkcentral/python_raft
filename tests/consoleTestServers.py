@@ -31,12 +31,16 @@
 
 import fcntl
 import os
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import termios
 import threading
+import unittest
+from contextlib import contextmanager
+from unittest.mock import patch
 
 import paramiko
 
@@ -45,6 +49,39 @@ PASSWORD = "secret"
 # Gives a program the terminal on its standard input as its own, so that Ctrl-C reaches it.
 WITH_TERMINAL = [sys.executable, "-S", "-c", "import fcntl, os, sys, termios; "
                  "fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"]
+
+
+def letCtrlCIn():
+    """Let Ctrl-C raise in the tests of a module, and end the programs they start.
+
+    A shell turns it off for what it runs in the background, and programs take that over.
+    """
+    unittest.addModuleCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+
+
+def pressCtrlC():
+    signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+
+
+@contextmanager
+def interruptedMessage(session, number: int):
+    """Press Ctrl-C when half of a message to the box has gone, the one with this number."""
+    connection = session.console.get_transport().packetizer
+    write = connection.write_all
+    left = number
+
+    def writeHalves(data):
+        nonlocal left
+        left -= 1
+        write(data[:20])
+        if left == 0:
+            pressCtrlC()
+        write(data[20:])
+
+    with patch.object(connection, "write_all", writeHalves):
+        yield
+    if left > 0:
+        raise AssertionError(f"The message did not come: {left} more were to come before it")
 
 
 def readUntil(stream, marker: bytes, timeout: float = 10) -> bytes:
@@ -135,6 +172,21 @@ class socksServer(tcpServer):
                 pass
 
 
+class sshTransport(paramiko.Transport):
+    """Counts the messages it has sent."""
+
+    def __init__(self, *args, **options):
+        self.sent = 0
+        self.sentMore = threading.Condition()
+        super().__init__(*args, **options)
+
+    def _send_message(self, data):
+        super()._send_message(data)
+        with self.sentMore:
+            self.sent += 1
+            self.sentMore.notify_all()
+
+
 class sshSession(paramiko.ServerInterface):
     """Runs commands and shells for real, as this user."""
 
@@ -171,14 +223,16 @@ class sshSession(paramiko.ServerInterface):
             self._stopping.wait()
         if command == b"refuse":
             return False
-        threading.Thread(target=self._run, args=(channel, command), daemon=True).start()
+        threading.Thread(target=self._run, args=(channel, command, channel.get_transport().sent), daemon=True).start()
         return True
 
-    def _run(self, channel, command):
-        # The input, or its end, comes after the client has the answer to its request, so
-        # nothing below can overtake that answer.
-        given = channel.recv(65536)
+    def _run(self, channel, command, sent):
+        # Nothing from the command may overtake the answer to the request for it.
+        transport = channel.get_transport()
+        with transport.sentMore:
+            transport.sentMore.wait_for(lambda: transport.sent > sent, 10)
         if command == b"drop the connection":
+            channel.recv(1)  # The end of the input, so that the client is past sending.
             channel.get_transport().close()
             return
         environment = {**os.environ, "PATH": self._path} if self._path else None
@@ -187,7 +241,7 @@ class sshSession(paramiko.ServerInterface):
                                        stderr=subprocess.PIPE, cwd=self._home, env=environment, start_new_session=True)
         except FileNotFoundError:
             return  # The test is over, and its home folder gone.
-        threading.Thread(target=self._give, args=(process, channel, given), daemon=True).start()
+        threading.Thread(target=self._give, args=(process, channel), daemon=True).start()
         errors = threading.Thread(target=self._send, daemon=True,
                                   args=(process, process.stderr, channel.sendall_stderr))
         errors.start()
@@ -205,12 +259,11 @@ class sshSession(paramiko.ServerInterface):
             pass  # The client has gone.
 
     @staticmethod
-    def _give(process, channel, given):
+    def _give(process, channel):
         try:
-            while given:
+            while given := channel.recv(65536):
                 process.stdin.write(given)
                 process.stdin.flush()
-                given = channel.recv(65536)
         except OSError:
             pass  # The command ended without reading it all.
         try:
@@ -295,7 +348,7 @@ class sshServer(tcpServer):
         super().__init__()
 
     def handle(self, connection):
-        transport = paramiko.Transport(connection, **self._options)
+        transport = sshTransport(connection, **self._options)
         self._transports.append(transport)
         for key in self._hostKeys:
             transport.add_server_key(key)
