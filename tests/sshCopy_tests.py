@@ -321,7 +321,10 @@ class TestDestination(copyTestCase):
 
     def test_program_that_is_running_is_replaced(self):
         # Writing to it, instead of a new file beside it, fails with "Text file busy".
-        shutil.copy("/bin/sh", f"{self.box}/program")
+        if sys.platform == "darwin":  # It does not run a copy of its own programs.
+            put(f"{self.box}/program", '#!/bin/sh\neval "$2"\n', 0o755)
+        else:
+            shutil.copy("/bin/sh", f"{self.box}/program")
         put(f"{self.here}/program", "new", 0o755)
         said = []
 
@@ -331,7 +334,9 @@ class TestDestination(copyTestCase):
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
+        deadline = time.monotonic() + 10
         while not os.path.exists(f"{self.home}/started"):
+            self.assertLess(time.monotonic(), deadline, "the program did not start")
             time.sleep(0.01)
         self.session.copy_to(f"{self.here}/program", f"{self.box}/program")
         self.assertEqual((said, get(f"{self.box}/program")), ([], b"new"))
