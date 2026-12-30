@@ -30,7 +30,7 @@ with session.attach(columns=100, rows=30) as stream:
 
 * `run` raises `consoleTimeoutError`, which holds the output so far, when the command does not finish in time. It is also a `TimeoutError`. The command may still be running on the device, unless `end_command=True` was given.
 * `run(command, on_output=...)` calls `on_output("stdout" or "stderr", data)` with the bytes as they come, one call at a time but from other threads than the caller's. The result then holds no output. If it raises, `run` stops waiting and raises the same.
-* `run(command, end_command=True)` ends the command on the device, with all that it started, when `run` stops waiting for it: at the time limit, at Ctrl-C, or when `on_output` raises. What it still writes is kept or handed on, except to an `on_output` that raised. That needs the connection.
+* `run(command, end_command=True)` ends the command on the device, with all that it started, when `run` stops waiting for it: at the time limit, at Ctrl-C, or when `on_output` raises. What it still writes is kept or handed on, except to an `on_output` that raised. That needs the connection. [Work a Box from the Command Line](../xts_commands.md#run) says what can be missed.
 * `run(command, terminal=(80, 24, "xterm"))` gives the command a terminal, by its columns, rows and type. Programs then write each line at once. Output and errors come as one, as `stdout`, with `\r\n` at the end of each line.
 * `open` on an SSH console takes a `timeout` in seconds for each step of connecting and logging in.
 * `run` and `attach` open an SSH connection that is not open. Each uses its own channel, so the shell behind `write` is not disturbed.

@@ -59,11 +59,24 @@ QUIET_TIME = 2
 END_OF_INPUT = b"\x04"
 
 # Says which process the command is, and becomes it. The command is given as $0.
-START_COMMAND = 'echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
+START_COMMAND = 'export RAFT_COMMAND={marker}; echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
 # Asks the process $1 and all that it started to end, and makes them if they have not after 2
-# seconds. They are found by their parents: with dropbear their process group is its own too.
+# seconds. They are found by their parents, and those whose parent has ended by the marker $2 in
+# what they were started with: with dropbear their process group and session are its own too.
 END_COMMAND = '''
 all=" $1 "
+marker=RAFT_COMMAND=$2
+marked() {
+    if printf 'a\\0b' | grep -q b; then
+        grep -l "$marker" /proc/[0-9]*/environ
+    else  # This grep stops at a zero byte, which read passes over.
+        for each in /proc/[0-9]*/environ; do
+            while line=; read -r line || [ "$line" ]; do
+                case "$line" in *"$marker"*) echo "$each"; break;; esac
+            done < "$each"
+        done
+    fi 2>/dev/null
+}
 parents() {
     if [ -r /proc/self/stat ]; then
         for each in /proc/[0-9]*/stat; do
@@ -74,6 +87,11 @@ parents() {
     fi 2>/dev/null
 }
 find_more() {
+    for each in $(marked); do
+        each=${each#/proc/}
+        each=${each%/environ}
+        case "$all" in *" $each "*) ;; *) all="$all$each ";; esac
+    done
     table=$(parents)
     more=1
     while [ "$more" ]; do
@@ -366,7 +384,7 @@ class sshConsole(consoleInterface):
             with endLock:
                 if pid and not ended:
                     ended = True
-                    self._endCommand(command, pid)
+                    self._endCommand(command, pid, marker.decode())
 
         def stop(finished):
             if not begun.wait(START_TIMEOUT):
@@ -406,7 +424,7 @@ class sshConsole(consoleInterface):
             raise consoleTimeoutError(str(e), text(), e.stderr) from None
         return commandResult(exitCode, text(), errors)
 
-    def _endCommand(self, command: str, pid: int) -> None:
+    def _endCommand(self, command: str, pid: int, marker: str) -> None:
         """End a command that is running on the box. A failure is logged."""
         def wait(channel):
             channel.shutdown_write()
@@ -417,7 +435,7 @@ class sshConsole(consoleInterface):
             transport = self.console.get_transport()
             if transport is None or not transport.is_active():
                 raise consoleError("the connection was lost")
-            exitCode, _, _ = self._execute(f"sh -c {shlex.quote(END_COMMAND)} sh {pid}", wait, END_TIMEOUT)
+            exitCode, _, _ = self._execute(f"sh -c {shlex.quote(END_COMMAND)} sh {pid} {marker}", wait, END_TIMEOUT)
             if exitCode == 0:
                 return
         except consoleError as e:

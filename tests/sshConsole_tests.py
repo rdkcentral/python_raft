@@ -203,6 +203,26 @@ class TestRunWithOutputAsItComes(sshTestCase):
         self.assertIn("[echo begun", str(caught.exception))
         self.assertEnds(self.pid())
 
+    if sys.platform == "linux":  # What a process was started with is found in /proc.
+        def test_what_outlives_the_command_that_started_it_ends_too(self):
+            for command in ("sleep 300 & echo $! > pid", "(setsid sh -c 'echo $$ > pid; exec sleep 300' &)"):
+                with self.subTest(command), self.assertRaises(consoleTimeoutError):
+                    self.session.run(command, timeout=1, end_command=True)
+                self.assertEnds(self.pid())
+                os.unlink(f"{self.home}/pid")
+
+        def test_box_whose_grep_stops_at_a_zero_byte(self):
+            # As one in some builds of BusyBox does.
+            tools = tempfile.TemporaryDirectory()
+            self.addCleanup(tools.cleanup)
+            with open(f"{tools.name}/grep", "w", encoding="utf-8") as file:
+                file.write("#!/bin/sh\nexit 1\n")
+            os.chmod(f"{tools.name}/grep", 0o755)
+            self.session = self.console(self.startServer(home=self.home, path=f"{tools.name}:{os.environ['PATH']}"))
+            with self.assertRaises(consoleTimeoutError):
+                self.session.run("sleep 300 & echo $! > pid", timeout=1, end_command=True)
+            self.assertEnds(self.pid())
+
     def test_time_runs_out_while_the_output_is_not_taken(self):
         taken = threading.Event()
         self.addCleanup(taken.set)

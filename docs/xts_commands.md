@@ -81,6 +81,8 @@ xts raft run ls -l "/opt/my folder"
 
 Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds. What it still writes in that time is passed on.
 
+What it left running in the background is ended too. That is found by the variable `RAFT_COMMAND`, which the command has in its environment, so two things are missed once the program that started them has ended: what was started with an environment cleared, as by `su -`, and everything on a box with no `/proc`.
+
 `--tty` gives the command a terminal, of the size of yours, or 80 by 24 if you have none. Many programs hold their output back until they end unless it goes to a terminal, so use this to see each line as it is written:
 
 ```bash
