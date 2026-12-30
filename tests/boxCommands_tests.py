@@ -106,10 +106,13 @@ class restartingBox(sshServer):
     """An SSH server that can be away for a while."""
 
     away = False
+    silent = False  # It takes connections, and says nothing.
 
     def handle(self, connection):
         if self.away:
             connection.close()
+        elif self.silent:
+            time.sleep(LIMIT)
         else:
             super().handle(connection)
 
@@ -798,6 +801,33 @@ class TestReboot(boxTestCase):
         thread.start()
         self.addCleanup(thread.join, LIMIT)
         self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
+
+    def test_no_step_goes_past_the_time_limit(self):
+        self.restartWhenAsked("two")
+        # It is up again, and too slow to say so in time.
+        self.tool("cat", f'[ ! -e {self.home}/asked ] || sleep 6; exec /bin/cat "{self.home}/started"')
+        started = time.monotonic()
+        self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_request_that_hangs_ends_with_the_time_limit(self):
+        self.tool("reboot", "exec sleep 20")
+        started = time.monotonic()
+        self.assertIn("had not gone down 2 seconds after", self.fails("reboot", "--timeout", "2"))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_box_that_does_not_greet_in_time(self):
+        def goSilent():
+            waitFor(lambda: os.path.exists(f"{self.home}/asked"), "the reboot")
+            self.server.silent = True
+            self.server.dropAll()
+
+        thread = threading.Thread(target=goSilent, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, LIMIT)
+        started = time.monotonic()
+        self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
+        self.assertLess(time.monotonic() - started, 6)
 
     def test_box_that_refuses(self):
         self.tool("reboot", "echo not allowed >&2; exit 1")
