@@ -202,7 +202,7 @@ class sshSession(paramiko.ServerInterface):
         self._terminals = {}
 
     def check_auth_password(self, username, password):
-        good = username in self._users and password == PASSWORD
+        good = username in self._users and password == PASSWORD and not self._keys
         if good:
             self._logins.append(username)
         return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED

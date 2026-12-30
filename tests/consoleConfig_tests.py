@@ -87,7 +87,7 @@ class TestConsoleConfig(unittest.TestCase):
         # So that no key of the person who runs this can log in, and "~" is this folder.
         with patch.dict(os.environ, HOME=self.workspace):
             os.environ.pop("SSH_AUTH_SOCK", None)
-            for given, opens in ({"key": "~/id_box"}, True), ({"password": "wrong"}, False):
+            for given, opens in ({"key": "~/id_box"}, True), ({"password": PASSWORD}, False):
                 with self.subTest(given):
                     session = self.session(type="ssh", ip="127.0.0.1", port=server.port, username=USERNAME, **given)
                     self.addCleanup(session.close)
