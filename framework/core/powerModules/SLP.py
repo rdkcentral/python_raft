@@ -54,8 +54,7 @@ class powerSLP():
         self.port = 23
         if port:
             self.port = port
-        self.telnet = telnet(self.log, '{}:{}'.format(self.ip, self.port),
-                             self.username, self.password)
+        self.telnet = telnet(self.log, "", self.ip, self.username, self.password, self.port)
 
     def command(self, cmd):
         """
@@ -73,7 +72,7 @@ class powerSLP():
             raise RuntimeError('Cannot connect to PDU via telnet')
         self.telnet.read_very_eager()
         if self.telnet.write(cmd):
-            if b"Command successful" not in self.telnet.read_until(
+            if "Command successful" not in self.telnet.read_until(
                     "Command successful"):
                 result = False
         else:

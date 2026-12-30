@@ -42,7 +42,7 @@ class remoteOlimex():
         self.remoteController = remoteController
 
     def command(self, cmd:str):
-        self.telnet=telnet(self.log, self.log.logPath ,'{}:{}'.format( self.remoteController["ip"], self.remoteController["port"] ), None, None)
+        self.telnet=telnet(self.log, "", self.remoteController["ip"], None, None, self.remoteController["port"])
         if False==self.telnet.connect():
             return False
         self.telnet.read_very_eager()

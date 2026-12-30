@@ -294,7 +294,8 @@ class telnet(consoleInterface):
 
     Args:
         log (logModule): Log module to be used.
-        workspacePath (str): Path of the tests workspace to create the session.log file.
+        workspacePath (str): Path of the tests workspace to create the session.log file. If it is
+            empty, there is no file.
         host (str): IP address of the host to open a session with.
         username (str): Username to login to the session with.
         password (str): Password to login to the session with.
@@ -326,11 +327,15 @@ class telnet(consoleInterface):
         except:
             self.host = host
             self.port = port
-        self.sessionLogFile = workspacePath + "session.log"
-        try:
-            self.sessionLogHand = open(self.sessionLogFile, "w+")
-        except (OSError, IOError) as e:
-            self.log.error('Failed to initiate session log file - %s' % e)
+        self.sessionLogFile = None
+        self.sessionLogHand = None
+        if workspacePath:
+            self.sessionLogFile = workspacePath + "session.log"
+            try:
+                # Appended to, as a serial console of the same test writes to the same file.
+                self.sessionLogHand = open(self.sessionLogFile, "a+")
+            except (OSError, IOError) as e:
+                self.log.error('Failed to initiate session log file - %s' % e)
 
     def open(self, raise_on_error: bool = False) -> bool:
         """Open the telnet session.
