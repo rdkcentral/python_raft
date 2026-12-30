@@ -156,9 +156,9 @@ class screen:
     def hide(self, text: str) -> str:
         """Take what is secret out of a text."""
         for secret in self.secrets:
-            # A short one is hidden only as a word: gaps in other words would give it away.
-            edge = r"\b" if len(secret) < 4 else ""
-            text = re.sub(edge + re.escape(secret) + edge, "***", text)
+            # A short one is hidden only on its own: gaps in other words would give it away.
+            before, after = (r"(?<!\w)", r"(?!\w)") if len(secret) < 4 else ("", "")
+            text = re.sub(before + re.escape(secret) + after, "***", text)
         return text
 
     @contextlib.contextmanager

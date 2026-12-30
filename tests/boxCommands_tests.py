@@ -327,6 +327,11 @@ class TestRun(boxTestCase):
         self.device = {"consoles": [{"default": self.ssh(password="a")}]}
         self.assertIn("Authentication failed", self.fails("run", "true", code=255))
 
+    def test_short_password_that_is_not_all_letters_is_hidden(self):
+        self.device["other"] = {"password": "a$"}
+        errors = self.fails("run", "--timeout", "1", ": --password 'a$' on; sleep 5", code=124)
+        self.assertNotIn("a$", errors)
+
     def test_ssh_console_is_used_when_the_default_is_another(self):
         self.device = {"consoles": [{"default": {"type": "serial", "port": "/dev/none"}}, {"network": self.ssh()}]}
         self.assertEqual(self.raft("run", "echo yes"), (0, "yes\n", ""))
