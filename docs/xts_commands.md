@@ -106,7 +106,14 @@ xts raft copy --changed-only build/rootfs :/
 xts raft copy :/var/log/messages logs/
 ```
 
-Progress shows when standard error is a terminal, which it is with `xts/raft.sh` and not through xts.
+Progress shows when standard error is a terminal, which it is with `xts/raft.sh` and not through xts. For a program, `--progress` writes it to standard error as lines, with xts too:
+
+```text
+progress 1048576 20971520
+progress 20971520 20971520
+```
+
+These are the bytes copied and the bytes in all, which are left out for a folder from the box, as they are not known. A line comes at most five times a second, and one always comes at the end. Other lines there are errors, which start with `raft: `.
 
 A copy that is stopped, by Ctrl-C, a request to end or `--timeout`, first removes what it had written, if the box still answers.
 

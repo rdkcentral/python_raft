@@ -601,6 +601,21 @@ class TestCopy(boxTestCase):
         for paths in (("file", "there"), (":file", ":there")):
             self.assertIn("must start with :", self.fails("copy", *paths))
 
+    def test_progress_for_a_program(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        os.mkdir(f"{self.home}/folder")
+        put(f"{self.home}/folder/file", "content")
+        started = time.monotonic()
+        code, output, errors = self.raft("copy", "--progress", "large", ":there")
+        lines = errors.splitlines()
+        self.assertEqual((code, output, lines[-1]), (0, "1 file copied\n", "progress 5000000 5000000"))
+        self.assertLess(len(lines), 3 + 5 * (time.monotonic() - started))
+        for line in lines:
+            self.assertRegex(line, r"\Aprogress \d+ 5000000\Z")
+        self.assertEqual(self.raft("copy", "--progress", ":folder", "back"), (0, "1 file copied\n", "progress 7\n"))
+        self.assertEqual(self.raft("copy", "--progress", "--changed-only", ":folder", "back"),
+                         (0, "0 files copied\n", "progress 0\n"))
+
     def test_stopping_leaves_nothing_on_the_box(self):
         with open(f"{self.here}/large", "wb") as file:
             file.truncate(1 << 30)
@@ -832,6 +847,18 @@ class TestXts(boxTestCase):
     def test_run(self):
         self.assertEqual(self.raft("run", "sh", "-c", "echo \"$1\"; echo err >&2; exit 3", "sh", "a  $b"),
                          (3, "a  $b\n", "err\n"))
+
+    def test_progress_comes_as_the_copy_goes(self):
+        put(f"{self.here}/large", "x" * 20_000_000)
+        real = shutil.which("tar")
+        self.tool("tar", f"while [ ! -e {self.home}/go ]; do sleep 0.1; done; exec {real} \"$@\"")
+        process = self.start([XTS, "raft", "copy", "--config", self.config(), "--progress", "large", ":there"])
+        # The box has not taken any of it to a file yet, and holds the rest back.
+        self.assertRegex(process.stderr.readline(), rb"\Aprogress \d+ 20000000\n\Z")
+        put(f"{self.home}/go", "")
+        output, errors = process.communicate(timeout=LIMIT)
+        self.assertEqual((process.returncode, output, errors.splitlines()[-1]),
+                         (0, b"1 file copied\n", b"progress 20000000 20000000"))
 
     def test_run_with_the_configuration_on_standard_input(self):
         given = get(self.config()).encode()

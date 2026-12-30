@@ -58,6 +58,8 @@ BY_SIGNAL = 128
 REQUESTS = signal.SIGINT, signal.SIGTERM, signal.SIGHUP
 # Seconds in which more signals are the same request to end: Ctrl-C and xts can each send one.
 SAME_REQUEST = 0.5
+# Seconds between two lines or figures of progress.
+PROGRESS_INTERVAL = 0.2
 
 # Settings and the environment variable each is taken from when it is not given.
 SETTINGS = {
@@ -409,25 +411,39 @@ def copy(args, target: box, out: screen) -> dict:
     def path(given):
         return given[1:] or "./" if given.startswith(":") else given
 
-    shown = False
+    last, latest, shown = 0, (0, None), None
+    atTerminal = os.isatty(out.errors) and not args.progress
 
-    def progress(done, total):
+    def show():
         nonlocal shown
-        now = time.monotonic()
-        if now - progress.last >= 0.2 or done == total:
-            progress.last = now
-            shown = True
+        shown = latest
+        done, total = latest
+        if args.progress:
+            text = f"progress {done}{'' if total is None else f' {total}'}\n"
+        else:
             part = f"{done * 100 // total}% of {total / 1e6:.1f} MB" if total else f"{done / 1e6:.1f} MB"
-            out.show("stderr", f"\r\033[K{part}".encode())
+            text = f"\r\033[K{part}"
+        out.show("stderr", text.encode())
 
-    progress.last = 0
+    def progress(*figures):
+        nonlocal last, latest
+        latest = figures
+        now = time.monotonic()
+        if now - last >= PROGRESS_INTERVAL:
+            last = now
+            show()
+
     session = target.shell()
     try:
         files = (session.copy_to if toBox else session.copy_from)(
             path(args.source), path(args.destination), changed_only=args.changed_only, timeout=args.timeout,
-            progress=progress if os.isatty(out.errors) else None)
+            progress=progress if args.progress or atTerminal else None)
+        if args.progress and shown is None:
+            show()  # There was nothing to copy, which a program is told too.
     finally:
-        if shown:
+        if args.progress and shown not in (None, latest):
+            show()
+        if atTerminal and shown:
             out.show("stderr", b"\r\033[K")
     if not args.json:
         out.show("stdout", f"{plural(len(files), 'file')} copied\n".encode())
@@ -625,6 +641,9 @@ it has said nothing for 2 seconds.""")
 A path that starts with : is on the box, and without a / after that it is in the home folder.
 With / at the end of the destination, it is the folder to copy into.
   copy app.tar :/tmp/          copy :/var/log/messages ./""")
+    each.add_argument("--progress", action="store_true",
+                      help='write lines on standard error for a program to read: "progress", the bytes copied and, '
+                           "where it is known, the bytes in all")
     each.add_argument("--changed-only", action="store_true", help="pass over files that are the same, by checksum")
     each.add_argument("--timeout", type=seconds, metavar="SECONDS", help="time limit, or else none")
     each.add_argument("source", metavar="from", help="file or folder to copy")
