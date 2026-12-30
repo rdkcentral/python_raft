@@ -138,12 +138,13 @@ class socksServer(tcpServer):
 class sshSession(paramiko.ServerInterface):
     """Runs commands and shells for real, as this user."""
 
-    def __init__(self, stopping, home, path, users, logins):
+    def __init__(self, stopping, home, path, users, logins, keys=()):
         self._stopping = stopping
         self._home = home
         self._path = path
         self._users = users
         self._logins = logins
+        self._keys = keys
         self._sizes = {}
         self._terminals = {}
 
@@ -153,8 +154,14 @@ class sshSession(paramiko.ServerInterface):
             self._logins.append(username)
         return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED
 
+    def check_auth_publickey(self, username, key):
+        good = username in self._users and key in self._keys
+        if good:
+            self._logins.append(username)
+        return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED
+
     def get_allowed_auths(self, username):
-        return "password"
+        return "publickey" if self._keys else "password"
 
     def check_channel_request(self, kind, chanid):
         return paramiko.OPEN_SUCCEEDED
@@ -272,13 +279,15 @@ class sshServer(tcpServer):
         home (str): Folder that commands start in.
         path (str): Folders to find programs in, as for a shell.
         users (list): Names that may log in. The names that did are in logins.
+        keys (list): Keys that may log in, in place of the password.
     """
 
-    def __init__(self, *hostKeys, home=None, path=None, users=(USERNAME,), **options):
+    def __init__(self, *hostKeys, home=None, path=None, users=(USERNAME,), keys=(), **options):
         self._hostKeys = hostKeys
         self._home = home
         self._path = path
         self._users = users
+        self._keys = keys
         self.logins = []
         self._options = options
         self._stopping = threading.Event()
@@ -292,7 +301,7 @@ class sshServer(tcpServer):
             transport.add_server_key(key)
         try:
             transport.start_server(server=sshSession(self._stopping, self._home, self._path,
-                                                      self._users, self.logins))
+                                                      self._users, self.logins, self._keys))
         except (paramiko.SSHException, EOFError, OSError):
             pass  # A client that refuses the host key leaves here.
 

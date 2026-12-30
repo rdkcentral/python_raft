@@ -146,7 +146,7 @@ class sshConsole(consoleInterface):
         address (str): IP address of the host to connect to.
         username (str): Username for logging into the host.
         password (str): Password for logging into the host.
-        key (str, optional): Filepath of ssh key to use.
+        key (str, optional): Filepath of the private key to log in with.
         known_hosts (str, optional): Filepath of known_hosts file to use. A host whose key is not
             in it, or differs, is refused. Without one, any key is accepted.
         port (int, optional): SSH port of the host. Defaults to 22.
@@ -207,7 +207,7 @@ class sshConsole(consoleInterface):
                     self.address,
                     username=self.username,
                     password=password,
-                    key_filename=self.key,
+                    key_filename=os.path.expanduser(self.key),
                     port=self.port,
                     **options
                 )

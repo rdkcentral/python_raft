@@ -33,11 +33,14 @@ import os
 import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+import paramiko
 
 sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 
 from framework.core.deviceManager import consoleClass
+from tests.consoleTestServers import USERNAME, sshServer
 
 PROXY = "socks5h://127.0.0.1:1080"
 
@@ -73,6 +76,20 @@ class TestConsoleConfig(unittest.TestCase):
     def test_ssh_without_them(self):
         session = self.session(type="ssh", ip="box", username="root")
         self.assertEqual((session.proxy, session.known_hosts), (None, None))
+
+    def test_ssh_key_logs_in_where_passwords_are_refused(self):
+        key = paramiko.RSAKey.generate(2048)
+        key.write_private_key_file(f"{self.workspace}id_box")
+        server = sshServer(paramiko.RSAKey.generate(2048), keys=[key])
+        self.addCleanup(server.stop)
+        # So that no key of the person who runs this can log in, and "~" is this folder.
+        with patch.dict(os.environ, HOME=self.workspace):
+            os.environ.pop("SSH_AUTH_SOCK", None)
+            for given, opens in ({"key": "~/id_box"}, True), ({"password": "wrong"}, False):
+                with self.subTest(given):
+                    session = self.session(type="ssh", ip="127.0.0.1", port=server.port, username=USERNAME, **given)
+                    self.addCleanup(session.close)
+                    self.assertEqual(session.open(timeout=10), opens)
 
     def test_telnet_proxy(self):
         self.assertEqual(self.telnet(proxy=PROXY).proxy, PROXY)

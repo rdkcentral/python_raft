@@ -345,7 +345,7 @@ file or a folder, need no SFTP server, and raise `consoleError` when a copy fail
 
 Uses `paramiko.SSHClient`. Supports key-based and password auth.
 
-Config fields: `type: "ssh"`, `address`/`ip`, `username`, `password`, `port` (default 22), `known_hosts`, `proxy`, `prompt`.
+Config fields: `type: "ssh"`, `address`/`ip`, `username`, `password`, `port` (default 22), `key` (path of a private key), `known_hosts`, `proxy`, `prompt`.
 
 With `known_hosts`, a host whose key is not in the file, or has changed, is refused. Without it any
 key is accepted. `proxy` is a SOCKS5 proxy, such as `socks5h://127.0.0.1:1080`.

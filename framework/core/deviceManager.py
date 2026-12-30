@@ -82,13 +82,14 @@ class consoleClass():
                 address = config.get("ip")
             username = config.get("username")
             password = config.get("password")
+            key = config.get("key")
             known_hosts = config.get("known_hosts")
             port = int(config.get("port",22))
             if not address:
                 log.error("ssh console config has not been provided an [ip/address]")
             if not username:
                 log.error("ssh console config has not been provided an [username]")
-            self.session = sshConsole(log, address, username, password, known_hosts=known_hosts, port=port, prompt=self.prompt, proxy=config.get("proxy"))
+            self.session = sshConsole(log, address, username, password, key=key, known_hosts=known_hosts, port=port, prompt=self.prompt, proxy=config.get("proxy"))
         elif self.type == "serial":
             port = config.get("port")
             baudRate = config.get("baudRate")
