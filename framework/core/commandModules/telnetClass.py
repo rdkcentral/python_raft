@@ -43,12 +43,14 @@ except ModuleNotFoundError:
             self.port = port
             self.timeout = timeout
             self.sock = None
+            self.decoder = telnetDecoder()
             if host:
                 self.open(host, port, timeout)
 
         def open(self, host, port=23, timeout=socket._GLOBAL_DEFAULT_TIMEOUT):
             self.host = host
             self.port = port
+            self.decoder = telnetDecoder()
             self.sock = socket.create_connection((host, port), timeout)
 
         def close(self):
@@ -58,28 +60,44 @@ except ModuleNotFoundError:
 
         def write(self, buffer):
             if self.sock:
-                self.sock.sendall(buffer)
+                self.sock.sendall(buffer.replace(b'\xff', b'\xff\xff'))
+
+        def _receive(self, timeout):
+            """
+            Read once from the socket, and answer telnet's own commands.
+            Returns None at the end, and b'' if only commands came.
+            Raises OSError if nothing came within the timeout: 0 does not wait.
+            """
+            before = self.sock.gettimeout()
+            self.sock.settimeout(timeout)
+            try:
+                data = self.sock.recv(1024)
+            finally:
+                self.sock.settimeout(before)
+            if not data:
+                return None
+            content, reply = self.decoder.feed(data)
+            if reply:
+                self.sock.sendall(reply)
+            return content
 
         def read_until(self, match, timeout=None):
             if not self.sock:
                 return b''
 
             buffer = b''
-            start_time = time.time()
-            while True:
-                if timeout and (time.time() - start_time) > timeout:
-                    break
+            deadline = None if timeout is None else time.monotonic() + timeout
+            wait = self.sock.gettimeout()
+            while match not in buffer:
+                if deadline is not None:
+                    wait = max(0, deadline - time.monotonic())
                 try:
-                    data = self.sock.recv(1024)
-                    if not data:
-                        break
-                    buffer += data
-                    if match in buffer:
-                        break
-                except socket.timeout:
+                    data = self._receive(wait)
+                except OSError:
                     break
-                except Exception:
+                if data is None:
                     break
+                buffer += data
             return buffer
 
         def read_all(self):
@@ -87,12 +105,9 @@ except ModuleNotFoundError:
                 return b''
             buffer = b''
             try:
-                while True:
-                    data = self.sock.recv(1024)
-                    if not data:
-                        break
+                while (data := self._receive(self.sock.gettimeout())) is not None:
                     buffer += data
-            except Exception:
+            except OSError:
                 pass
             return buffer
 
@@ -105,21 +120,12 @@ except ModuleNotFoundError:
                 return b''
 
             buffer = b''
-            # Use non-blocking recv to drain any immediately available data.
-            self.sock.setblocking(False)
             try:
-                while True:
-                    try:
-                        data = self.sock.recv(1024)
-                    except BlockingIOError:
-                        # No more data available without blocking.
-                        break
-                    if not data:
-                        break
+                while (data := self._receive(0)) is not None:
                     buffer += data
-            finally:
-                # Restore blocking mode for subsequent operations.
-                self.sock.setblocking(True)
+            except BlockingIOError:
+                # No more data available without blocking.
+                pass
             return buffer
 
         def read_eager(self):
@@ -137,15 +143,10 @@ except ModuleNotFoundError:
             if not self.sock:
                 return b''
 
-            self.sock.setblocking(False)
             try:
-                try:
-                    data = self.sock.recv(1024)
-                except BlockingIOError:
-                    data = b''
-            finally:
-                self.sock.setblocking(True)
-            return data
+                return self._receive(0) or b''
+            except BlockingIOError:
+                return b''
     # Create a mock telnetlib module
     class telnetlib:
         Telnet = Telnet
@@ -238,7 +239,8 @@ class telnetStream(consoleStream):
         self._socket = console.tn.sock
         self._timeoutBefore = self._socket.gettimeout()
         self._socket.settimeout(self.POLL_INTERVAL)
-        self._decoder = telnetDecoder()
+        # The replacement for telnetlib may have read half of a command.
+        self._decoder = getattr(console.tn, "decoder", None) or telnetDecoder()
         self._replies = bytearray()
         self._held = b""
         # The standard library's telnetlib can hold more than the last read_until returned.

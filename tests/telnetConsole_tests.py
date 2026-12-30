@@ -29,8 +29,10 @@
 #*   **
 #/* ******************************************************************************
 
+import importlib.util
 import os
 import queue
+import select
 import sys
 import tempfile
 import threading
@@ -78,6 +80,8 @@ def receive(connection, count):
 
 class telnetTestCase(unittest.TestCase):
 
+    telnet = telnet
+
     def setUp(self):
         self.server = telnetServer()
         self.addCleanup(self.server.stop)
@@ -86,7 +90,7 @@ class telnetTestCase(unittest.TestCase):
         self.workspace = folder.name + "/"
 
     def console(self, username=None, password=None, host="127.0.0.1", port=None, **options):
-        console = telnet(Mock(), self.workspace, host, username, password, port or self.server.port, **options)
+        console = self.telnet(Mock(), self.workspace, host, username, password, port or self.server.port, **options)
         self.addCleanup(console.sessionLogHand.close)
         self.addCleanup(lambda: console.tn and console.close())
         return console
@@ -273,6 +277,51 @@ class TestOpen(telnetTestCase):
         self.assertTrue(console.open(raise_on_error=True))
         thread.join(10)
         self.assertEqual(said, [b"root\r\n", b"secret\r\n"])
+
+
+class TestWithoutTelnetlib(telnetTestCase):
+    """The replacement used where Python has no telnetlib, from 3.13."""
+
+    def setUp(self):
+        super().setUp()
+        name = "framework.core.commandModules.telnetClassWithoutTelnetlib"
+        spec = importlib.util.spec_from_file_location(name, telnetClass.__file__)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, {"telnetlib": None}):
+            spec.loader.exec_module(module)
+        self.telnet = module.telnet
+        self.session = self.console()
+        self.session.open()
+        self.box = self.server.connection()
+
+    def test_read_until_answers_negotiation_and_does_not_show_it(self):
+        self.box.sendall(bytes([IAC, DO, WINDOW_SIZE, IAC, WILL, ECHO]) + b"login: ")
+        self.assertEqual(self.session.read_until("login: "), "login: ")
+        self.assertEqual(receive(self.box, 6), bytes([IAC, WONT, WINDOW_SIZE, IAC, DO, ECHO]))
+
+    def test_other_reads_do_not_show_negotiation(self):
+        for read in (self.session.read_all, self.session.read_very_eager, self.session.read_some):
+            with self.subTest(read.__name__):
+                self.box.sendall(bytes([IAC, DO, WINDOW_SIZE]) + b"hello")
+                select.select([self.session.tn.sock], [], [], 10)
+                self.assertEqual(read(), "hello")
+
+    def test_read_until_times_out_after_an_eager_read(self):
+        self.assertEqual(self.session.read_very_eager(), "")
+        result = queue.Queue()
+        threading.Thread(target=lambda: result.put(self.session.read_until("x", timeout=0.2)), daemon=True).start()
+        self.assertEqual(result.get(timeout=5), "")
+
+    def test_read_until_waits_longer_than_the_connection_did(self):
+        self.session.tn.sock.settimeout(0.05)
+        threading.Timer(0.3, self.box.sendall, [b"late> "]).start()
+        self.assertEqual(self.session.read_until("> ", timeout=5), "late> ")
+
+    def test_attach(self):
+        stream = self.session.attach()
+        self.addCleanup(stream.close)
+        self.box.sendall(bytes([IAC, DO, WINDOW_SIZE]) + b"hello")
+        self.assertEqual(readUntil(stream, b"hello"), b"hello")
 
 
 class TestProxy(telnetTestCase):
