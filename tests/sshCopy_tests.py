@@ -44,7 +44,7 @@ import time
 import tracemalloc
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import paramiko
 
@@ -54,8 +54,10 @@ from framework.core.commandModules.consoleInterface import (consoleError, consol
                                                             consoleTimeoutError)
 from framework.core.commandModules.serialClass import serialSession
 from framework.core.commandModules.sshConsole import sshConsole
+from framework.core.commandModules.sshCopy import sshCopy
 from framework.core.commandModules.telnetClass import telnet
-from tests.consoleTestServers import PASSWORD, USERNAME, socksServer, sshServer
+from tests.consoleTestServers import (PASSWORD, USERNAME, interruptedMessage, letCtrlCIn, pressCtrlC, socksServer,
+                                     sshServer)
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 OTHER_KEY = paramiko.ECDSAKey.generate()
@@ -65,6 +67,10 @@ NAMES = ["-rf", "a b", " ", "it's \"quoted\"", "$(touch owned) `touch owned`", "
          "back\\slash\\n", "new\nline", "~", "...", "-", "%s", "Grüße-日本", "x" * 200]
 if sys.platform == "linux":  # macOS takes only names that are UTF-8.
     NAMES.append(os.fsdecode(b"\xff\xfe"))
+
+
+def setUpModule():
+    letCtrlCIn()
 
 
 def put(path, content=b"content", mode=0o644):
@@ -486,8 +492,10 @@ class TestFailure(copyTestCase):
         for copy, source, target in self.bothWays():
             put(f"{source}/a", bytes(8_000_000))
             put(f"{target}/a", "old")
-            with self.assertRaisesRegex(consoleError, "Failed to copy"):
+            with self.assertRaises(consoleError) as caught:
                 copy(f"{source}/a", f"{target}/a", progress=lambda *_: self.server.dropAll())
+            self.assertEqual(str(caught.exception), f"Failed to copy [{source}/a] to [{target}/a] - "
+                             "the SSH connection to 127.0.0.1 was lost")
             self.assertEqual(get(f"{target}/a"), b"old")
             # What a box cannot be told to remove stays beside the file.
             for each in os.listdir(self.box):
@@ -541,6 +549,54 @@ class TestTimeout(copyTestCase):
         with self.assertRaises(consoleTimeoutError):
             self.session.copy_to(f"{self.here}/a", f"{self.box}/a", timeout=0.5)
         self.assertEqual(self.session.run("echo still here").stdout, "still here\n")
+
+
+class TestInterrupted(copyTestCase):
+    """A copy that is stopped by a signal leaves nothing."""
+
+    def test_in_the_middle_of_a_message_to_the_box(self):
+        put(f"{self.here}/a", bytes(8_000_000))
+        self.session.open()
+        # The first messages open channels, and the later ones carry the file.
+        for number in (1, 4, 20, 60):
+            with self.subTest(number), interruptedMessage(self.session, number):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.session.copy_to(f"{self.here}/a", f"{self.box}/new/a")
+            self.assertEqual(os.listdir(self.box), [])
+            self.assertEqual(self.session.run("echo still here").stdout, "still here\n")
+
+    def test_again_during_the_cleaning(self):
+        clean = sshCopy._cleanBox
+
+        def pressed(*each):
+            pressCtrlC()
+            time.sleep(0.2)
+            pressCtrlC()
+            clean(*each)
+            pressCtrlC()
+
+        for copy, source, target in self.bothWays():
+            put(f"{source}/a/file", bytes(8_000_000))
+            with patch.object(sshCopy, "_cleanBox", pressed), self.assertRaises(KeyboardInterrupt):
+                copy(f"{source}/a", f"{target}/a", progress=lambda *_: pressCtrlC())
+            self.assertEqual(os.listdir(target), [])
+
+    def test_while_the_box_puts_the_files_in_place(self):
+        # What the box has been given to do goes on without the connection, unless it is ended.
+        self.tool("sync", f"echo $PPID > {self.home}/pid; exec sleep 3")
+        put(f"{self.here}/a/file")
+        os.symlink("file", f"{self.here}/a/link")
+
+        def pressLater():
+            while not os.path.exists(f"{self.home}/pid"):
+                time.sleep(0.05)
+            pressCtrlC()
+
+        waiting = threading.Thread(target=pressLater, daemon=True)
+        waiting.start()
+        with self.assertRaises(KeyboardInterrupt):
+            self.session.copy_to(f"{self.here}/a", f"{self.box}/a")
+        self.assertEqual(os.listdir(self.box), [])
 
 
 class TestProgress(copyTestCase):

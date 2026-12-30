@@ -43,19 +43,40 @@ from .consoleInterface import (commandResult, consoleError, consoleInterface, co
 from .consoleStream import consoleStream
 from .proxySocket import openProxySocket
 from .sshCopy import sshCopy
+from .steadyWork import steadyWork
 from paramiko import SSHClient
 
 # Seconds to wait for each step through a proxy, and for the box to open a terminal.
 CONNECT_TIMEOUT = 30
 # Seconds to wait for the box to end a command.
 END_TIMEOUT = 15
+# Seconds to wait for the box to say which process a command is, when it is to be ended.
+START_TIMEOUT = 2
+# Seconds without output after which no more is waited for, once a command has been ended.
+QUIET_TIME = 2
+
+# What Ctrl-D sends: a command that reads its terminal finds the end of the input.
+END_OF_INPUT = b"\x04"
 
 # Says which process the command is, and becomes it. The command is given as $0.
-START_COMMAND = 'echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
+START_COMMAND = 'export RAFT_COMMAND={marker}; echo {marker} $$; exec "${{SHELL:-/bin/sh}}" -c "$0"'
 # Asks the process $1 and all that it started to end, and makes them if they have not after 2
-# seconds. They are found by their parents: with dropbear their process group is its own too.
+# seconds. They are found by their parents, and those whose parent has ended by the marker $2 in
+# what they were started with: with dropbear their process group and session are its own too.
 END_COMMAND = '''
 all=" $1 "
+marker=RAFT_COMMAND=$2
+marked() {
+    if printf 'a\\0b' | grep -q b; then
+        grep -l "$marker" /proc/[0-9]*/environ
+    else  # This grep stops at a zero byte, which read passes over.
+        for each in /proc/[0-9]*/environ; do
+            while line=; read -r line || [ "$line" ]; do
+                case "$line" in *"$marker"*) echo "$each"; break;; esac
+            done < "$each"
+        done
+    fi 2>/dev/null
+}
 parents() {
     if [ -r /proc/self/stat ]; then
         for each in /proc/[0-9]*/stat; do
@@ -66,6 +87,11 @@ parents() {
     fi 2>/dev/null
 }
 find_more() {
+    for each in $(marked); do
+        each=${each#/proc/}
+        each=${each%/environ}
+        case "$all" in *" $each "*) ;; *) all="$all$each ";; esac
+    done
     table=$(parents)
     more=1
     while [ "$more" ]; do
@@ -147,6 +173,9 @@ class sshConsole(consoleInterface):
         username (str): Username for logging into the host.
         password (str): Password for logging into the host.
         key (str, optional): Filepath of the private key to log in with.
+        key_only (bool, optional): If True, that key is all the box is offered: no other key, from
+            ~/.ssh or an SSH agent, and no password. The password then only unlocks the key file,
+            if it needs one. Defaults to False.
         known_hosts (str, optional): Filepath of known_hosts file to use. A host whose key is not
             in it, or differs, is refused. Without one, any key is accepted.
         port (int, optional): SSH port of the host. Defaults to 22.
@@ -154,12 +183,14 @@ class sshConsole(consoleInterface):
         proxy (str, optional): SOCKS5 proxy to connect through, such as socks5h://127.0.0.1:1080.
     """
 
-    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None, proxy=None) -> None:
+    def __init__(self, log, address, username, password, key=None, known_hosts=None, port=22, prompt=None, proxy=None,
+                 key_only=False) -> None:
         super().__init__(log, prompt)
         self.address = address
         self.username = username
         self.password = password
         self.key = key
+        self.key_only = key_only
         self.port = port
         self.known_hosts = known_hosts
         self.proxy = proxy
@@ -202,7 +233,20 @@ class sshConsole(consoleInterface):
             password = self.password or ''
 
             # Only use key-based auth if a key file is explicitly provided
-            if self.key:
+            if self.key_only:
+                if not self.key:
+                    raise ValueError("key_only is set, and there is no key")
+                self.console.connect(
+                    self.address,
+                    username=self.username,
+                    passphrase=password,
+                    key_filename=os.path.expanduser(self.key),
+                    port=self.port,
+                    look_for_keys=False,
+                    allow_agent=False,
+                    **options
+                )
+            elif self.key:
                 self.console.connect(
                     self.address,
                     username=self.username,
@@ -258,21 +302,25 @@ class sshConsole(consoleInterface):
             transport = self.console.get_transport()
         return transport
 
-    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False) -> commandResult:
+    def run(self, command: str, timeout: float = 60, on_output=None, end_command: bool = False,
+            terminal: tuple = None) -> commandResult:
         """Run one command on its own channel and wait for it to end.
 
-        The connection is opened if it is not open, and stays open. The command has no terminal
-        and nothing to read. The interactive shell that write() uses is not touched.
+        The connection is opened if it is not open, and stays open. The command has nothing to
+        read, and no terminal unless told. The interactive shell that write() uses is not touched.
 
         Args:
             command (str): Command to run.
             timeout (float): Time limit in seconds, or None for no limit. Defaults to 60.
             on_output (callable): Called with "stdout" or "stderr" and the bytes, as they come,
-                from more than one thread but one call at a time. The result then holds no output.
-                If it raises, the wait is given up and run() raises the same.
+                from other threads than the caller's but one call at a time. The result then holds
+                no output. If it raises, the wait is given up and run() raises the same.
             end_command (bool): If True, a command that is not waited for to its end, as when the
                 time runs out or Ctrl-C is pressed, is ended on the box too, with all it started.
-                That needs the connection. Defaults to False.
+                What it still writes is passed on. That needs the connection. Defaults to False.
+            terminal (tuple): Columns, rows and type of a terminal to give the command, such as
+                (80, 24, "xterm"). Its output and errors then come as one, as output, with the
+                line ends of a terminal. Defaults to none.
 
         Returns:
             commandResult: The exit code, output and errors of the command.
@@ -287,37 +335,66 @@ class sshConsole(consoleInterface):
         outputLock = threading.Lock()
         marker = secrets.token_hex(16).encode() if end_command else None
         pid = None
+        begun = threading.Event()  # The process is known, or will not be.
+        ended = False
+        endLock = threading.Lock()
+        latest = time.monotonic()
         refusals = []
 
         def give(name, data):
+            nonlocal latest
             with outputLock:
                 try:
                     on_output(name, data)
                 except Exception as e:
                     refusals.append(e)
                     raise _outputRefused() from e
+            latest = time.monotonic()
 
         def take(data):
+            nonlocal latest
             if data and on_output:
                 give("stdout", data)
             elif data:
                 output.append(data)
+                latest = time.monotonic()
 
         def work(channel):
             nonlocal pid
-            channel.shutdown_write()
+            if terminal:
+                channel.sendall(END_OF_INPUT)
+            else:
+                channel.shutdown_write()
             # What comes before the marker is from the files a shell reads as it starts.
             held = b""
             while data := channel.recv(65536):
                 if marker and pid is None:
                     held += data
                     before, found, after = held.partition(marker + b" ")
-                    number, ended, rest = after.partition(b"\n")
-                    if not ended:
+                    number, complete, rest = after.partition(b"\n")
+                    if not complete:
                         continue
                     pid, held, data = int(number), b"", before + rest
+                    begun.set()
                 take(data)
             take(held)
+
+        def end():
+            nonlocal ended
+            with endLock:
+                if pid and not ended:
+                    ended = True
+                    self._endCommand(command, pid, marker.decode())
+
+        def stop(finished):
+            if not begun.wait(START_TIMEOUT):
+                self.log.error(f"[{command}] could not be ended on {self.address} - it has not said that it started")
+                return
+            end()
+            # The last of its output may still be on its way.
+            limit = time.monotonic() + END_TIMEOUT
+            while not finished.wait(0.1) and time.monotonic() < min(limit, latest + QUIET_TIME):
+                pass
 
         def text():
             return b"".join(output).decode("utf-8", errors="replace")
@@ -325,20 +402,29 @@ class sshConsole(consoleInterface):
         sent = command
         if marker:
             sent = f"sh -c {shlex.quote(START_COMMAND.format(marker=marker.decode()))} {shlex.quote(command)}"
+        self._openTransport()
+        steady = steadyWork()
+
+        def execute():
+            try:
+                return self._execute(sent, work, timeout, name=command, steady=steady, terminal=terminal,
+                                     on_errors=on_output and (lambda data: give("stderr", data)),
+                                     on_stop=stop if end_command else None)
+            except BaseException:
+                end()
+                raise
+            finally:
+                begun.set()
+
         try:
-            exitCode, _, errors = self._execute(sent, work, timeout, name=command,
-                                                on_errors=on_output and (lambda data: give("stderr", data)))
-        except BaseException as e:
-            if pid:
-                self._endCommand(command, pid)
-            if isinstance(e, _outputRefused):
-                raise refusals[0] from None
-            if isinstance(e, consoleTimeoutError):
-                raise consoleTimeoutError(str(e), text(), e.stderr) from None
-            raise
+            exitCode, _, errors = steady.do(execute, 1)
+        except _outputRefused:
+            raise refusals[0] from None
+        except consoleTimeoutError as e:
+            raise consoleTimeoutError(str(e), text(), e.stderr) from None
         return commandResult(exitCode, text(), errors)
 
-    def _endCommand(self, command: str, pid: int) -> None:
+    def _endCommand(self, command: str, pid: int, marker: str) -> None:
         """End a command that is running on the box. A failure is logged."""
         def wait(channel):
             channel.shutdown_write()
@@ -349,14 +435,15 @@ class sshConsole(consoleInterface):
             transport = self.console.get_transport()
             if transport is None or not transport.is_active():
                 raise consoleError("the connection was lost")
-            exitCode, _, _ = self._execute(f"sh -c {shlex.quote(END_COMMAND)} sh {pid}", wait, END_TIMEOUT)
+            exitCode, _, _ = self._execute(f"sh -c {shlex.quote(END_COMMAND)} sh {pid} {marker}", wait, END_TIMEOUT)
             if exitCode == 0:
                 return
         except consoleError as e:
             reason = str(e)
         self.log.error(f"[{command}] could not be ended on {self.address} - {reason}")
 
-    def _execute(self, command: str | bytes, work, timeout: float, name: str = None, on_errors=None) -> tuple:
+    def _execute(self, command: str | bytes, work, timeout: float, name: str = None, on_errors=None,
+                 on_stop=None, steady: steadyWork = None, terminal: tuple = None) -> tuple:
         """Run a command on its own channel, and do some work with the channel meanwhile.
 
         Args:
@@ -367,6 +454,11 @@ class sshConsole(consoleInterface):
             name (str): What to call the command in messages. Defaults to the command.
             on_errors (callable): Called with the bytes of the errors as they come, on another
                 thread, in place of returning them. What it raises is raised here.
+            on_stop (callable): Called when the time runs out or the work is told to stop, on
+                another thread and before the channel is closed. It is given an event, which is
+                set when all output has been read.
+            steady (steadyWork): What can tell this to stop.
+            terminal (tuple): Columns, rows and type of a terminal for the command, or None.
 
         Returns:
             tuple: The exit code, what the work returned, and the errors of the command.
@@ -376,6 +468,7 @@ class sshConsole(consoleInterface):
         """
         transport = self._openTransport()
         expired = threading.Event()
+        finished = threading.Event()
         started = time.monotonic()
         errors = []
         failures = []
@@ -393,10 +486,22 @@ class sshConsole(consoleInterface):
                 failures.append(e)
                 _closeChannel(channel)
 
+        def stop():
+            try:
+                if on_stop:
+                    on_stop(finished)
+            finally:
+                # Ends every wait below, including the one for the box to accept the command.
+                _closeChannel(channel)
+
         def expire():
             expired.set()
-            # Ends every wait below, including the one for the box to accept the command.
-            _closeChannel(channel)
+            stop()
+            if steady:
+                steady.lateWith(timedOut())
+
+        def timedOut():
+            return consoleTimeoutError(f"[{name}] did not finish within {timeout} seconds", stderr=text())
 
         try:
             channel = transport.open_session(timeout=timeout)
@@ -404,12 +509,18 @@ class sshConsole(consoleInterface):
                 timer = threading.Timer(max(0, started + timeout - time.monotonic()), expire)
                 timer.daemon = True
                 timer.start()
+            if steady:
+                steady.stopWith(stop)
+            if terminal:
+                columns, rows, kind = terminal
+                channel.get_pty(kind, columns, rows)
             channel.exec_command(command)
             # Read beside the output: a command blocks when either one fills up.
             errorReader = threading.Thread(target=readErrors, daemon=True)
             errorReader.start()
             result = work(channel)
             errorReader.join()
+            finished.set()
             if failures:
                 raise failures[0]
             exitCode = channel.recv_exit_status()
@@ -421,6 +532,9 @@ class sshConsole(consoleInterface):
                 raise consoleError(f"Failed to run [{name}] on {self.address} - {e}") from e
             expired.set()
         finally:
+            finished.set()
+            if steady:
+                steady.stopWith(None)
             if timer:
                 timer.cancel()
             if channel:
@@ -428,7 +542,7 @@ class sshConsole(consoleInterface):
             if errorReader:
                 errorReader.join()
         if expired.is_set():
-            raise consoleTimeoutError(f"[{name}] did not finish within {timeout} seconds", stderr=text())
+            raise timedOut()
         return exitCode, result, text()
 
     def copy_to(self, local: str, remote: str, changed_only: bool = False, timeout: float = None,
@@ -445,8 +559,8 @@ class sshConsole(consoleInterface):
             changed_only (bool): If True, a file with the same content, by its checksum, is not
                 sent again. Defaults to False.
             timeout (float): Time limit in seconds. Defaults to no limit.
-            progress (callable): Called with the bytes copied so far and the bytes in all. If it
-                raises, the copy is given up.
+            progress (callable): Called, on another thread, with the bytes copied so far and
+                the bytes in all. If it raises, the copy is given up.
 
         Returns:
             list: The paths on the box of the files that were sent.
@@ -469,8 +583,8 @@ class sshConsole(consoleInterface):
             changed_only (bool): If True, a file with the same content, by its checksum, is not
                 fetched again. Defaults to False.
             timeout (float): Time limit in seconds. Defaults to no limit.
-            progress (callable): Called with the bytes copied so far and the bytes in all, which
-                is None for a folder. If it raises, the copy is given up.
+            progress (callable): Called, on another thread, with the bytes copied so far and
+                the bytes in all, which is None for a folder. If it raises, the copy is given up.
 
         Returns:
             list: The paths here of the files that were written.

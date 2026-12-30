@@ -45,10 +45,13 @@ from dataclasses import dataclass, field
 import paramiko
 
 from .consoleInterface import consoleError, consoleOpenError, consoleTimeoutError
+from .steadyWork import steadyWork
 
 CHUNK = 65536
 # Seconds to wait for the box to remove what a failed copy left.
 CLEAN_TIMEOUT = 15
+# Seconds to wait to be told that the connection was lost, once something has failed.
+LOST_TIMEOUT = 0.5
 # Older kernels take no more than 128 KiB of arguments for one program.
 ARGUMENTS_SIZE = 60000
 # The programs a box may have to tell whether a file has changed, best first.
@@ -135,10 +138,12 @@ def _permissions(listed: str) -> int:
     return mode
 
 
-def _checksum(path: str, program: str) -> str:
+def _checksum(path: str, program: str, check) -> str:
+    """Return the checksum of a file here. `check` is called often, and raises to stop it."""
     total = CHECKSUMS[program]()
     with open(path, "rb") as file:
         while data := file.read(CHUNK):
+            check()
             total.update(data)
     return total.hexdigest()
 
@@ -185,6 +190,8 @@ class sshCopy:
         self._numbers = itertools.count()
         # Unlike any other copy's, so that two at once do not meet.
         self._mark = f".raft-{secrets.token_hex(4)}"
+        self._process = None  # What is at work on the box.
+        self._steady = steadyWork()
 
     def send(self, local: str, remote: str) -> list:
         """Copy to the box, and return the paths of the files that were sent."""
@@ -195,7 +202,7 @@ class sshCopy:
                 remote = posixpath.join(remote, self._name(os.path.basename(os.path.abspath(local)), local))
             with _localFiles():
                 plan = self._planLocal(local, remote)
-            return self._sendPlan(plan)
+            return self._do(lambda: self._sendPlan(plan))
 
     def fetch(self, remote: str, local: str) -> list:
         """Copy from the box, and return the paths of the files that were written."""
@@ -204,8 +211,12 @@ class sshCopy:
             local = os.path.expanduser(os.fspath(local))
             if local.endswith("/"):
                 local = os.path.join(local, self._name(posixpath.basename(remote.rstrip("/")), remote))
-            plan, single = self._planBox(remote, local)
-            return self._fetchPlan(plan, remote, single)
+            return self._do(lambda: self._fetchPlan(*self._planBox(remote, local), remote))
+
+    def _do(self, work) -> list:
+        """Do the work of a copy, and clean up after it, where no signal can interrupt it."""
+        self._console._openTransport()
+        return self._steady.do(work, CLEAN_TIMEOUT + 5)
 
     @contextmanager
     def _explained(self, source, target):
@@ -237,9 +248,46 @@ class sshCopy:
     # Running things on the box
 
     def _execute(self, command: bytes, work, timeout: float = None) -> tuple:
+        """Run a command that says which process it is, and then do some work with its channel."""
+        failures = []
+
+        def begin(channel):
+            # After whatever the files say that a shell reads as it starts.
+            mark, said = self._mark.encode() + b" ", b""
+            while mark not in said or b"\n" not in said.partition(mark)[2]:
+                data = channel.recv(CHUNK)
+                if not data:
+                    return b""  # It did not start. The exit code and errors say why.
+                said += data
+            self._process = int(said.partition(mark)[2])
+            try:
+                return work(channel)
+            except consoleError as e:
+                failures.append(e)
+                raise
+
+        self._process = None
+        steady = None if timeout else self._steady
         if timeout is None and self._deadline is not None:
             timeout = max(0, self._deadline - time.monotonic())
-        return self._console._execute(command, work, timeout)
+        try:
+            done = self._console._execute(b"echo " + self._mark.encode() + b" $$; " + command, begin, timeout, steady=steady)
+        except (consoleOpenError, consoleTimeoutError):
+            raise
+        except consoleError as e:
+            if e in failures:
+                raise
+            # Its message holds the command, which says nothing to whoever asked for the copy.
+            transport = self._console.console.get_transport()
+            if transport is not None and e.__cause__ is not None:
+                transport.join(LOST_TIMEOUT)
+            if e.__cause__ is None or transport is None or not transport.is_active():
+                raise consoleError(f"the SSH connection to {self._console.address} was lost") from e
+            raise consoleError(f"the box did not run a step of the copy: {e.__cause__}") from e
+        if self._process is None and done[0] == 0:
+            raise consoleError("the box did not run a step of the copy, and does not say why")
+        self._process = None
+        return done
 
     def _script(self, script: bytes, read=None, timeout: float = None) -> tuple:
         """Run a script, which is not limited in length as a command is.
@@ -260,7 +308,7 @@ class sshCopy:
                 pass
             return output
 
-        return self._execute(b"LC_ALL=C sh", work, timeout)
+        return self._execute(b"LC_ALL=C exec sh", work, timeout)
 
     @staticmethod
     def _readAll(channel) -> bytes:
@@ -279,6 +327,7 @@ class sshCopy:
             raise consoleError(f"on the box: {reason or f'exit code {code}'}")
 
     def _count(self, data: bytes, total: int) -> None:
+        self._steady.check()
         self._done += len(data)
         if self._progress:
             self._progress(self._done, total)
@@ -312,7 +361,7 @@ class sshCopy:
             folder, name = posixpath.split(path)
             return posixpath.join(folder, self._mark, name)
 
-        made, sent, process = [], [], []
+        made, sent = [], []
         places = {posixpath.dirname(path) for path in [each[1] for each in plan.files + plan.links]}
         try:
             # All is looked at before anything is changed.
@@ -338,7 +387,7 @@ class sshCopy:
             if sent:
                 with _localFiles():
                     plan.size = sum(os.path.getsize(source) for source, _, _, _ in sent)
-                self._sendFiles(sent, plan, process)
+                self._sendFiles(sent, plan)
 
             moved = {}
             for path in [each[1] for each in sent] + [path for _, path in plan.links]:
@@ -362,11 +411,11 @@ class sshCopy:
             code, _, errors = self._script(b"".join(script))
             self._check(code, errors)
         except BaseException:
-            self._cleanBox(places, made, process)
+            self._cleanBox(places, made)
             raise
         return [path for _, path, _, _ in sent]
 
-    def _sendFiles(self, sent: list, plan: _plan, process: list) -> None:
+    def _sendFiles(self, sent: list, plan: _plan) -> None:
         """Write the files under their temporary names, as one archive that tar unpacks."""
         # The folder of a single file, or the folder that is copied.
         base = next((path for path, mode in plan.folders if mode is not None), None)
@@ -400,11 +449,8 @@ class sshCopy:
                 return data
 
         def work(channel):
-            def listen():
-                with suppress(ValueError):
-                    process.append(int(self._readAll(channel)))
-
-            listener = threading.Thread(target=listen, daemon=True)
+            # Tar says nothing here, but where it ends it does so before all is sent.
+            listener = threading.Thread(target=self._readAll, args=(channel,), daemon=True)
             listener.start()
             box = toBox(channel)
             try:
@@ -435,19 +481,18 @@ class sshCopy:
             finally:
                 listener.join()
 
-        code, _, errors = self._execute(b"echo $$; cd " + _quote(base) + b" && LC_ALL=C exec tar -xf -", work)
-        process.clear()
+        code, _, errors = self._execute(b"cd " + _quote(base) + b" && LC_ALL=C exec tar -xf -", work)
         self._check(code, errors)
 
-    def _cleanBox(self, places: set, made: list, process: list) -> None:
+    def _cleanBox(self, places: set, made: list) -> None:
         """Remove what a failed copy left, if the box still answers."""
         transport = self._console.console.get_transport()
         if transport is None or not transport.is_active():
             return
         script = b""
-        if process:
-            # It may still be writing what had reached the box.
-            script += b"kill -9 %d 2>/dev/null && sleep 1\n" % process[0]
+        if self._process:
+            # It may still be at work on what had reached the box.
+            script += b"kill -9 %d 2>/dev/null && sleep 1\n" % self._process
         script += _batches("rm -rf", [posixpath.join(folder, self._mark) for folder in places]).replace(b" || exit 1", b"")
         script += b"".join(b"rmdir " + _quote(path) + b" 2>/dev/null\n" for path, _ in reversed(made))
         with suppress(consoleError, OSError):
@@ -496,7 +541,7 @@ class sshCopy:
                 there[name[1:]] = (total, modes[name[1:]])
         with _localFiles():
             return {name: _permissions(mode) for name, (total, mode) in there.items()
-                    if name in files and _checksum(files[name], program) == total}
+                    if name in files and _checksum(files[name], program, self._steady.check) == total}
 
     # From the box
 
@@ -555,7 +600,7 @@ fi
             raise consoleError(f"the box gave a name that is not inside the folder: [{name}]")
         return os.path.join(local, *parts[1:])
 
-    def _fetchPlan(self, plan: _plan, remote: str, single: bool) -> list:
+    def _fetchPlan(self, plan: _plan, single: bool, remote: str) -> list:
         made, new = [], {}
         try:
             with _localFiles():

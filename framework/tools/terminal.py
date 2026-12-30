@@ -46,6 +46,10 @@ LEAVE_END = b"."
 LEAVE_WAIT = 1
 # When what was piped in has all been sent: seconds to wait for the first answer, and after each.
 FIRST_ANSWER = 10
+# Bytes to hold for a console that takes them slowly.
+HOLD = 1 << 20
+# Seconds to wait for it to take the last of them, when the person leaves.
+LAST_WAIT = 2
 SILENCE = 2
 
 
@@ -106,7 +110,10 @@ class consoleTerminal:
         self._greet = greet
         self._ended = threading.Event()
         self._heard = 0
+        self._full = False
         self._toSend = queue.Queue()
+        self._held = 0  # Bytes in the queue, and in the write under way.
+        self._holding = threading.Lock()
         # Wakes the wait for keys, when the size changes or the console ends.
         self._wakeUp, self._wake = os.pipe()
         os.set_blocking(self._wake, False)
@@ -142,8 +149,36 @@ class consoleTerminal:
     def _send(self) -> None:
         with suppress(OSError):  # The end of the console is seen by _show.
             while True:
-                self._stream.write(self._toSend.get())
-                self._toSend.task_done()
+                data = self._toSend.get()
+                self._stream.write(data)
+                self._hold(-len(data))
+
+    def _hold(self, change: int) -> None:
+        with self._holding:
+            self._held += change
+
+    def _put(self, data: bytes) -> None:
+        self._hold(len(data))
+        self._toSend.put(data)
+
+    def _putTyped(self, data: bytes) -> None:
+        """Send what was typed, or drop it with a bell as a full terminal does.
+
+        Waiting for room instead would keep the keys that leave from being seen.
+        """
+        if self._held < HOLD:
+            self._full = False
+            self._put(data)
+        elif not self._full:
+            self._full = True
+            if select.select([], [self._screen], [], 0)[1]:
+                writeAll(self._screen, b"\a")
+
+    def _sendRest(self) -> None:
+        """Wait a little for the console to take what is held."""
+        end = time.monotonic() + LAST_WAIT
+        while self._held and time.monotonic() < end and not self._ended.wait(0.01):
+            pass
 
     def _wakeWait(self, *_) -> None:
         with suppress(OSError):  # Full: it is awake already.
@@ -174,11 +209,13 @@ class consoleTerminal:
                     if not data:
                         return True  # The terminal was closed.
                     send, left = leave.feed(data)
+                    if send:
+                        self._putTyped(send)
                     if left:
+                        self._sendRest()
                         return True
-                    self._toSend.put(send)
                 elif not woken:
-                    self._toSend.put(leave.giveUp())
+                    self._putTyped(leave.giveUp())
             return False
         finally:
             termios.tcsetattr(self._keys, termios.TCSANOW, before)
@@ -194,8 +231,11 @@ class consoleTerminal:
                 if not data:
                     break
                 given = time.monotonic()
-                self._toSend.put(data)
-        while self._toSend.unfinished_tasks and not self._ended.wait(0.05):
+                self._put(data)
+                # The rest stays with whoever sends it until there is room.
+                while self._held >= HOLD and not self._ended.wait(0.05):
+                    pass
+        while self._held and not self._ended.wait(0.05):
             pass
         sent = time.monotonic()
         while not self._ended.is_set():

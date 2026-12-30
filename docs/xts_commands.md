@@ -79,7 +79,17 @@ xts raft run 'dmesg | tail -5'
 xts raft run ls -l "/opt/my folder"
 ```
 
-Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds.
+Ctrl-C, or `--timeout <seconds>` running out, ends the command on the box and all that it started. It is asked first, and made to end after a few seconds. What it still writes in that time is passed on.
+
+What it left running in the background is ended too. That is found by the variable `RAFT_COMMAND`, which the command has in its environment, so two things are missed once the program that started them has ended: what was started with an environment cleared, as by `su -`, and everything on a box with no `/proc`.
+
+`--tty` gives the command a terminal, of the size of yours, or 80 by 24 if you have none. Many programs hold their output back until they end unless it goes to a terminal, so use this to see each line as it is written:
+
+```bash
+xts raft run --tty ./my-test
+```
+
+Output and errors then come as one, on standard output (in `stdout` with `--json`), and each line ends with a carriage return and a line feed. Nothing can be typed to the command. For that, use `console`.
 
 If the connection drops, nothing can tell the box. The command goes on there until it next writes output, and one that writes none goes on to its end.
 
@@ -98,7 +108,16 @@ xts raft copy --changed-only build/rootfs :/
 xts raft copy :/var/log/messages logs/
 ```
 
-Progress shows when standard error is a terminal, which it is with `xts/raft.sh` and not through xts.
+Progress shows when standard error is a terminal, which it is with `xts/raft.sh` and not through xts. For a program, `--progress` writes it to standard error as lines, with xts too:
+
+```text
+progress 1048576 20971520
+progress 20971520 20971520
+```
+
+These are the bytes copied and the bytes in all, which are left out for a folder from the box, as they are not known. A line comes at most five times a second, and one always comes at the end. Other lines there are errors, which start with `raft: `.
+
+A copy that is stopped, by Ctrl-C, a request to end or `--timeout`, first removes what it had written, if the box still answers.
 
 ### power
 

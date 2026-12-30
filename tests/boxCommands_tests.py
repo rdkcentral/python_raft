@@ -32,6 +32,7 @@
 #
 # These need xts 2.1 or later, on the PATH or in ~/.local/bin. It is given a home folder of its own.
 
+import contextlib
 import fcntl
 import json
 import os
@@ -54,7 +55,7 @@ import yaml
 ROOT = os.path.realpath(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 sys.path.append(ROOT)
 
-from tests.consoleTestServers import PASSWORD, USERNAME, WITH_TERMINAL, sshServer, tcpServer
+from tests.consoleTestServers import PASSWORD, USERNAME, WITH_TERMINAL, letCtrlCIn, sshServer, tcpServer
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 BOX = [sys.executable, os.path.join(ROOT, "framework/tools/box.py")]
@@ -99,18 +100,20 @@ def isRunning(pid):
 
 
 def setUpModule():
-    """Let Ctrl-C end programs, which take this over: a shell turns it off for what it runs in the background."""
-    unittest.addModuleCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+    letCtrlCIn()
 
 
 class restartingBox(sshServer):
     """An SSH server that can be away for a while."""
 
     away = False
+    silent = False  # It takes connections, and says nothing.
 
     def handle(self, connection):
         if self.away:
             connection.close()
+        elif self.silent:
+            time.sleep(LIMIT)
         else:
             super().handle(connection)
 
@@ -241,7 +244,9 @@ class TestRun(boxTestCase):
         pid = int(waitFor(lambda: os.path.exists(f"{self.home}/pid") and get(f"{self.home}/pid"), "the command"))
         process.send_signal(number)
         _, errors = process.communicate(timeout=LIMIT)
-        self.assertEqual((process.returncode, errors), (128 + number, b"raft: interrupted\n"))
+        self.assertEqual(process.returncode, 128 + number)
+        # Before it can be what the shell on the box says of the end of its commands.
+        self.assertTrue(errors.endswith(b"raft: interrupted\n"), errors)
         waitFor(lambda: not isRunning(pid), "the command to end")
 
     def test_ctrl_c_ends_the_command_on_the_box(self):
@@ -252,6 +257,31 @@ class TestRun(boxTestCase):
 
     def test_being_told_to_end_ends_the_command_too(self):
         self.interrupt("sh -c 'echo $$ > pid; exec sleep 300'", signal.SIGTERM)
+
+    LAST_WORDS = "trap 'echo saved; echo bad >&2; exit 3' INT TERM; echo started; sleep 300 & wait"
+
+    def test_what_a_command_writes_as_it_is_ended_is_passed_on(self):
+        for options, output, errors in (([], b"saved\n", b"bad\n"), (["--tty"], b"saved\r\nbad\r\n", b"")):
+            for number in (signal.SIGINT, signal.SIGTERM):
+                with self.subTest(options, number=number):
+                    process = self.start([*BOX, "run", "--config", self.config(), *options, self.LAST_WORDS])
+                    self.assertIn(b"started", process.stdout.readline())
+                    process.send_signal(number)
+                    self.assertEqual(process.communicate(timeout=LIMIT), (output, errors + b"raft: interrupted\n"))
+                    self.assertEqual(process.returncode, 128 + number)
+
+    def test_what_it_writes_after_its_time_ran_out_is_in_the_json(self):
+        code, output, _ = self.raft("run", "--json", "--timeout", "2", self.LAST_WORDS)
+        result = json.loads(output)
+        self.assertEqual((code, result["stdout"], result["stderr"]), (124, "started\nsaved\n", "bad\n"))
+
+    def test_terminal_for_the_command(self):
+        command = "test -t 0 && test -t 1 && test -t 2 && stty size; echo bad >&2; exit 3"
+        self.assertEqual(self.raft("run", "--tty", command), (3, "24 80\r\nbad\r\n", ""))
+        self.assertEqual(self.raft("run", command), (3, "", "bad\n"))
+        person = terminal(self, [*BOX, "run", "--config", self.config(), "--tty", command], columns=91, rows=33)
+        self.assertEqual(person.wait(), 3)
+        person.expect(b"33 91")
 
     def test_command_ends_when_its_time_runs_out(self):
         self.assertIn("did not finish within 2", self.fails(
@@ -264,6 +294,14 @@ class TestRun(boxTestCase):
         process.stdout.close()
         self.assertEqual((process.wait(LIMIT), process.stderr.read()), (128 + signal.SIGPIPE, b""))
         self.assertFalse(isRunning(int(get(f"{self.home}/pid"))))
+
+    def test_time_runs_out_when_nobody_reads_the_output(self):
+        for options in ({}, {"stderr": subprocess.STDOUT}):
+            with self.subTest(options):
+                process = self.start([*BOX, "run", "--config", self.config(), "--timeout", "2",
+                                      "sh -c 'echo $$ > pid; exec yes'"], **options)
+                self.assertEqual(process.wait(LIMIT), 124)
+                self.assertFalse(isRunning(int(get(f"{self.home}/pid"))))
 
     def test_command_ended_by_a_signal_is_a_failure(self):
         self.assertIn("was ended on the box", self.fails("run", "kill -9 0", code=255))
@@ -292,6 +330,11 @@ class TestRun(boxTestCase):
     def test_short_password_does_not_leave_gaps_in_other_words(self):
         self.device = {"consoles": [{"default": self.ssh(password="a")}]}
         self.assertIn("Authentication failed", self.fails("run", "true", code=255))
+
+    def test_short_password_that_is_not_all_letters_is_hidden(self):
+        self.device["other"] = {"password": "a$"}
+        errors = self.fails("run", "--timeout", "1", ": --password 'a$' on; sleep 5", code=124)
+        self.assertNotIn("a$", errors)
 
     def test_ssh_console_is_used_when_the_default_is_another(self):
         self.device = {"consoles": [{"default": {"type": "serial", "port": "/dev/none"}}, {"network": self.ssh()}]}
@@ -418,6 +461,20 @@ class terminal:
         return self.process.returncode
 
 
+class listener(tcpServer):
+    """A Telnet console that says nothing, and may take nothing either."""
+
+    def __init__(self, takes=True):
+        self.takes = takes
+        self.given = b""
+        super().__init__()
+
+    def handle(self, connection):
+        with contextlib.suppress(OSError):
+            while self.takes and (data := connection.recv(65536)):
+                self.given += data
+
+
 class TestConsole(boxTestCase):
 
     LEAVE = b"\x1d."
@@ -508,21 +565,47 @@ class TestConsole(boxTestCase):
         person.type(self.LEAVE)
         self.assertEqual(person.wait(), 0)
 
+    def line(self, **options):
+        """Give the box a second console, which only listens."""
+        line = listener(**options)
+        self.addCleanup(line.stop)
+        self.device["consoles"].append({"line": {"type": "telnet", "ip": "127.0.0.1", "port": line.port}})
+        return line
+
+    def test_what_is_typed_just_before_leaving_is_sent(self):
+        line = self.line()
+        person = self.join("line")
+        person.type(b"hello\r" + self.LEAVE)
+        self.assertEqual(person.wait(), 0)
+        waitFor(lambda: b"hello\r" in line.given, "what was typed")
+
+    def test_large_input_waits_for_a_slow_console(self):
+        self.line(takes=False)
+        process = self.start([*BOX, "console", "--config", self.config(), "line"], stdin=subprocess.PIPE)
+        given, size = process.stdin.fileno(), 0
+        os.set_blocking(given, False)
+        while size < 60_000_000 and select.select([], [given], [], 5)[1]:
+            size += os.write(given, bytes(65536))
+        # What it holds, and what the system does on the way.
+        self.assertLess(size, 30_000_000)
+        process.terminate()
+        self.assertEqual(process.wait(LIMIT), 128 + signal.SIGTERM)
+
     def test_leaving_a_console_that_takes_nothing_more(self):
-        silent = tcpServer.__new__(tcpServer)
-        silent.handle = lambda connection: None
-        silent.__init__()
-        self.addCleanup(silent.stop)
-        self.device["consoles"].append({"line": {"type": "telnet", "ip": "127.0.0.1", "port": silent.port}})
+        self.line(takes=False)
         person = self.join("line")
         flags = fcntl.fcntl(person.near, fcntl.F_GETFL)
         fcntl.fcntl(person.near, fcntl.F_SETFL, flags | os.O_NONBLOCK)
-        for _ in range(3000):
+        person.expect(b"\n")
+        deadline = time.monotonic() + LIMIT
+        # Until it says that it does not keep any more.
+        while not select.select([person.near], [], [], 0)[0] and time.monotonic() < deadline:
             try:
                 person.type(b"x" * 4000)
             except BlockingIOError:
                 time.sleep(0.001)
         fcntl.fcntl(person.near, fcntl.F_SETFL, flags)
+        person.expect(b"\a")
         person.type(self.LEAVE)
         self.assertEqual(person.wait(), 0)
 
@@ -574,6 +657,45 @@ class TestCopy(boxTestCase):
         self.assertIn("none", self.fails("copy", ":none", "there"))
         for paths in (("file", "there"), (":file", ":there")):
             self.assertIn("must start with :", self.fails("copy", *paths))
+
+    def test_progress_for_a_program(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        os.mkdir(f"{self.home}/folder")
+        put(f"{self.home}/folder/file", "content")
+        started = time.monotonic()
+        code, output, errors = self.raft("copy", "--progress", "large", ":there")
+        lines = errors.splitlines()
+        self.assertEqual((code, output, lines[-1]), (0, "1 file copied\n", "progress 5000000 5000000"))
+        self.assertLess(len(lines), 3 + 5 * (time.monotonic() - started))
+        for line in lines:
+            self.assertRegex(line, r"\Aprogress \d+ 5000000\Z")
+        self.assertEqual(self.raft("copy", "--progress", ":folder", "back"), (0, "1 file copied\n", "progress 7\n"))
+        self.assertEqual(self.raft("copy", "--progress", "--changed-only", ":folder", "back"),
+                         (0, "0 files copied\n", "progress 0\n"))
+
+    def test_stopping_leaves_nothing_on_the_box(self):
+        with open(f"{self.here}/large", "wb") as file:
+            file.truncate(1 << 30)
+        os.mkdir(f"{self.home}/new")
+        for wait, numbers in enumerate(([signal.SIGINT], [signal.SIGTERM], [signal.SIGINT, signal.SIGTERM, signal.SIGINT])):
+            process = self.start([*BOX, "copy", "--config", self.config(), "large", ":new/there"])
+            waitFor(lambda: os.listdir(f"{self.home}/new"), "the copy to begin")
+            time.sleep(wait / 10)
+            for number in numbers:
+                process.send_signal(number)
+                time.sleep(0.1)
+            self.assertEqual(process.communicate(timeout=LIMIT), (b"", b"raft: interrupted\n"))
+            self.assertEqual((process.returncode, os.listdir(f"{self.home}/new")), (128 + numbers[0], []))
+
+    def test_lost_connection_says_which_copy(self):
+        put(f"{self.here}/large", "x" * 5_000_000)
+        self.tool("tar", f"echo $$ > {self.home}/pid; exec sleep 300")
+        process = self.start([*BOX, "copy", "--config", self.config(), "large", ":there"])
+        pid = int(waitFor(lambda: os.path.exists(f"{self.home}/pid") and get(f"{self.home}/pid"), "the copy to begin"))
+        self.addCleanup(os.kill, pid, signal.SIGKILL)
+        self.server.dropAll()
+        self.assertEqual(process.communicate(timeout=LIMIT), (
+            b"", b"raft: Failed to copy [large] to [there] - the SSH connection to 127.0.0.1 was lost\n"))
 
     def test_progress_is_shown_on_a_terminal(self):
         person = terminal(self, [*BOX, "copy", "--config", self.config(), "file", ":there"])
@@ -721,6 +843,33 @@ class TestReboot(boxTestCase):
         self.addCleanup(thread.join, LIMIT)
         self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
 
+    def test_no_step_goes_past_the_time_limit(self):
+        self.restartWhenAsked("two")
+        # It is up again, and too slow to say so in time.
+        self.tool("cat", f'[ ! -e {self.home}/asked ] || sleep 6; exec /bin/cat "{self.home}/started"')
+        started = time.monotonic()
+        self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_request_that_hangs_ends_with_the_time_limit(self):
+        self.tool("reboot", "exec sleep 20")
+        started = time.monotonic()
+        self.assertIn("had not gone down 2 seconds after", self.fails("reboot", "--timeout", "2"))
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_box_that_does_not_greet_in_time(self):
+        def goSilent():
+            waitFor(lambda: os.path.exists(f"{self.home}/asked"), "the reboot")
+            self.server.silent = True
+            self.server.dropAll()
+
+        thread = threading.Thread(target=goSilent, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, LIMIT)
+        started = time.monotonic()
+        self.assertIn("was not back after 3 seconds", self.fails("reboot", "--timeout", "3"))
+        self.assertLess(time.monotonic() - started, 6)
+
     def test_box_that_refuses(self):
         self.tool("reboot", "echo not allowed >&2; exit 1")
         self.assertIn("did not take the reboot: not allowed", self.fails("reboot"))
@@ -782,6 +931,18 @@ class TestXts(boxTestCase):
     def test_run(self):
         self.assertEqual(self.raft("run", "sh", "-c", "echo \"$1\"; echo err >&2; exit 3", "sh", "a  $b"),
                          (3, "a  $b\n", "err\n"))
+
+    def test_progress_comes_as_the_copy_goes(self):
+        put(f"{self.here}/large", "x" * 20_000_000)
+        real = shutil.which("tar")
+        self.tool("tar", f"while [ ! -e {self.home}/go ]; do sleep 0.1; done; exec {real} \"$@\"")
+        process = self.start([XTS, "raft", "copy", "--config", self.config(), "--progress", "large", ":there"])
+        # The box has not taken any of it to a file yet, and holds the rest back.
+        self.assertRegex(process.stderr.readline(), rb"\Aprogress \d+ 20000000\n\Z")
+        put(f"{self.home}/go", "")
+        output, errors = process.communicate(timeout=LIMIT)
+        self.assertEqual((process.returncode, output, errors.splitlines()[-1]),
+                         (0, b"1 file copied\n", b"progress 20000000 20000000"))
 
     def test_run_with_the_configuration_on_standard_input(self):
         given = get(self.config()).encode()

@@ -47,13 +47,18 @@ sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
 from framework.core.commandModules.consoleInterface import (consoleError, consoleOpenError,
                                                             consoleTimeoutError)
 from framework.core.commandModules.sshConsole import sshConsole
-from tests.consoleTestServers import PASSWORD, USERNAME, readUntil, socksServer, sshServer, tcpServer
+from tests.consoleTestServers import (PASSWORD, USERNAME, interruptedMessage, letCtrlCIn, pressCtrlC, readUntil,
+                                     socksServer, sshServer, tcpServer)
 
 HOST_KEY = paramiko.ECDSAKey.generate()
 OTHER_KEY = paramiko.ECDSAKey.generate()
 RSA_KEY = paramiko.RSAKey.generate(2048)
 # Refused logins are expected here, and paramiko logs each with a traceback.
 logging.getLogger("paramiko").setLevel(logging.CRITICAL)
+
+
+def setUpModule():
+    letCtrlCIn()
 
 
 class sshTestCase(unittest.TestCase):
@@ -198,10 +203,81 @@ class TestRunWithOutputAsItComes(sshTestCase):
         self.assertIn("[echo begun", str(caught.exception))
         self.assertEnds(self.pid())
 
+    if sys.platform == "linux":  # What a process was started with is found in /proc.
+        def test_what_outlives_the_command_that_started_it_ends_too(self):
+            for command in ("sleep 300 & echo $! > pid", "(setsid sh -c 'echo $$ > pid; exec sleep 300' &)"):
+                with self.subTest(command), self.assertRaises(consoleTimeoutError):
+                    self.session.run(command, timeout=1, end_command=True)
+                self.assertEnds(self.pid())
+                os.unlink(f"{self.home}/pid")
+
+        def test_box_whose_grep_stops_at_a_zero_byte(self):
+            # As one in some builds of BusyBox does.
+            tools = tempfile.TemporaryDirectory()
+            self.addCleanup(tools.cleanup)
+            with open(f"{tools.name}/grep", "w", encoding="utf-8") as file:
+                file.write("#!/bin/sh\nexit 1\n")
+            os.chmod(f"{tools.name}/grep", 0o755)
+            self.session = self.console(self.startServer(home=self.home, path=f"{tools.name}:{os.environ['PATH']}"))
+            with self.assertRaises(consoleTimeoutError):
+                self.session.run("sleep 300 & echo $! > pid", timeout=1, end_command=True)
+            self.assertEnds(self.pid())
+
+    def test_time_runs_out_while_the_output_is_not_taken(self):
+        taken = threading.Event()
+        self.addCleanup(taken.set)
+        started = time.monotonic()
+        with self.assertRaises(consoleTimeoutError):
+            self.session.run("echo $$ > pid; exec yes", on_output=lambda *_: taken.wait(60), end_command=True, timeout=1)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertEnds(self.pid())
+
     def test_command_that_ignores_the_request_is_made_to_end(self):
         with self.assertRaises(consoleTimeoutError):
             self.session.run("trap '' INT TERM; echo $$ > pid; while :; do sleep 1; done", timeout=1, end_command=True)
         self.assertEnds(self.pid())
+
+    def test_what_a_command_writes_as_it_is_ended_is_kept(self):
+        command = "trap 'echo saved; echo bad >&2; exit' INT TERM; echo begun; sleep 300 & wait"
+        for terminal in (None, (80, 24, "xterm")):
+            for onOutput in (None, lambda name, data: heard.__setitem__(name, heard[name] + data)):
+                heard = {"stdout": b"", "stderr": b""}
+                with self.subTest(terminal=terminal, collected=not onOutput):
+                    with self.assertRaises(consoleTimeoutError) as caught:
+                        self.session.run(command, timeout=1, end_command=True, terminal=terminal, on_output=onOutput)
+                    if not onOutput:
+                        heard = {name: getattr(caught.exception, name).encode() for name in heard}
+                    self.assertEqual(heard, {"stdout": b"begun\r\nsaved\r\nbad\r\n", "stderr": b""} if terminal else
+                                     {"stdout": b"begun\nsaved\n", "stderr": b"bad\n"})
+
+    def test_ctrl_c_in_the_middle_of_a_message_to_the_box(self):
+        # What the box is told as it gives this much output is that there is room for more.
+        self.session.open()
+        with interruptedMessage(self.session, 8), self.assertRaises(KeyboardInterrupt):
+            self.session.run("echo $$ > pid; exec yes", end_command=True, timeout=30)
+        self.assertEnds(self.pid())
+        self.assertEqual(self.session.run("echo still here").stdout, "still here\n")
+
+    def test_more_ctrl_c_while_the_command_is_ended(self):
+        endCommand = self.session._endCommand
+
+        def end(*each):
+            pressCtrlC()
+            time.sleep(0.2)
+            pressCtrlC()
+            endCommand(*each)
+            pressCtrlC()
+
+        with patch.object(self.session, "_endCommand", end), self.assertRaises(KeyboardInterrupt):
+            self.session.run("trap '' INT; echo $$ > pid; echo begun; while :; do sleep 1; done",
+                             on_output=lambda *_: pressCtrlC(), end_command=True, timeout=30)
+        self.assertEnds(self.pid())
+
+    def test_command_in_a_terminal(self):
+        result = self.session.run("test -t 1 && stty size; echo $TERM; echo bad >&2; cat; exit 3", timeout=20,
+                                  terminal=(91, 33, "vt100"))
+        self.assertEqual((result.exit_code, result.stdout, result.stderr),
+                         (3, "33 91\r\nvt100\r\nbad\r\n", ""))
 
     def test_command_that_cannot_be_ended_is_logged(self):
         def lose(name, data):
