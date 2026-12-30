@@ -61,13 +61,13 @@ class powerOlimex():
         Returns:
             bool: True if the command is successful, False otherwise.
         """
-        self.telnet=telnet(self.log, '{}:{}'.format(self.ip,self.port), None, None)
+        self.telnet=telnet(self.log, "", self.ip, None, None, self.port)
         if False==self.telnet.connect():
             return False
         self.telnet.read_very_eager()
         if False==self.telnet.write(cmd):
             return False
-        if not b"(OK)" in self.telnet.read_until("(OK)"):
+        if not "(OK)" in self.telnet.read_until("(OK)"):
             return False
         self.telnet.disconnect()
         return True
@@ -104,6 +104,6 @@ class powerOlimex():
             bool: True if the operation is successful, False otherwise.
         """
         result = self.powerOff()
-        if result != True:
+        if result is True:
             result = self.powerOn()
         return result

@@ -55,9 +55,12 @@ rackConfig:
                     consoles:
                         # - [ name ] - consoles should be listed here with a name. Defined as one of the types below.
                             # supported types:
-                            # [ type: "serial", port: "COM7", baudRate: "(default)115200", dataBits: "optional(8)", stopBits: "optional(1)", parity: "optional(None)", FlowControl: "optional(None)", ]
-                            # [ type: "ssh", port: 22, username: "test", password: "test" ]
-                            # [ type: "telnet", port: 23, username: "test", password: "test" ]
+                            # [ type: "serial", port: "COM7", baudRate: "(default)115200", dataBits: "optional(8)", stopBits: "optional(1)", parity: "optional(None)", flowControl: "optional(None)", ]
+                            #     parity: "None", "Even", "Odd", "Mark" or "Space". flowControl: "None", "xonxoff", "rtscts" or "dsrdtr"
+                            # [ type: "ssh", port: 22, username: "test", password: "test", known_hosts: "optional(path)", proxy: "optional(socks5h://127.0.0.1:1080)" ]
+                            #     known_hosts: hosts whose key is not in this file, or has changed, are refused. Without it any key is accepted
+                            # [ type: "telnet", port: 23, username: "test", password: "test", proxy: "optional(socks5h://127.0.0.1:1080)" ]
+                            #     proxy: a SOCKS5 proxy, which looks up the host name. With a login: socks5h://user:password@host:port
                         - default:
                             type: "serial"
                             port: "/dev/ttyUSB0"

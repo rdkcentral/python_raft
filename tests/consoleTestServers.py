@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+#/* *****************************************************************************
+# *
+# * If not stated otherwise in this file or this component's LICENSE file the
+# * following copyright and licenses apply:
+# *
+# * Copyright 2026 RDK Management
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# *
+# http://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# *
+#* ******************************************************************************
+#*
+#*   ** Project      : RAFT
+#*   ** @addtogroup  : tests
+#*   ** @date        : 30/12/2026
+#*   **
+#*   ** @brief : servers on 127.0.0.1 for the console tests
+#*   **
+#/* ******************************************************************************
+
+import fcntl
+import os
+import socket
+import struct
+import subprocess
+import termios
+import threading
+
+import paramiko
+
+USERNAME = "tester"
+PASSWORD = "secret"
+
+
+def readUntil(stream, marker: bytes, timeout: float = 10) -> bytes:
+    """Read a console stream until the marker has come. Raises TimeoutError if it does not."""
+    data = b""
+    while marker not in data:
+        more = stream.read(timeout)
+        if not more:
+            raise AssertionError(f"The stream ended after {data!r}")
+        data += more
+    return data
+
+
+class tcpServer:
+    """Accepts connections on a free port and gives each to handle(), on its own thread."""
+
+    def __init__(self):
+        self._listener = socket.create_server(("127.0.0.1", 0))
+        self.port = self._listener.getsockname()[1]
+        self._connections = []
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                connection, _ = self._listener.accept()
+            except OSError:
+                return
+            self._connections.append(connection)
+            threading.Thread(target=self.handle, args=(connection,), daemon=True).start()
+
+    def handle(self, connection):
+        raise NotImplementedError
+
+    def stop(self):
+        # Closing alone does not end an accept that is waiting on Linux.
+        for each in (self._listener, *self._connections):
+            try:
+                each.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            each.close()
+
+
+class socksServer(tcpServer):
+    """A SOCKS5 proxy (RFC 1928) which finds every host at 127.0.0.1."""
+
+    def __init__(self, login=None, refuse=False):
+        self.login = login
+        self.refuse = refuse
+        self.asked = []
+        super().__init__()
+
+    def handle(self, connection):
+        with connection, connection.makefile("rb") as given:
+            given.read(given.read(2)[1])
+            connection.sendall(bytes([5, 2 if self.login else 0]))
+            if self.login:
+                given.read(1)
+                login = tuple(given.read(given.read(1)[0]).decode() for _ in range(2))
+                connection.sendall(bytes([1, login != self.login]))
+                if login != self.login:
+                    return
+            kind = given.read(4)[3]
+            host = given.read(given.read(1)[0]).decode() if kind == 3 else socket.inet_ntoa(given.read(4))
+            port = struct.unpack(">H", given.read(2))[0]
+            self.asked.append((host, port))
+            connection.sendall(bytes([5, 5 if self.refuse else 0, 0, 1]) + bytes(6))
+            if self.refuse:
+                return
+            with socket.create_connection(("127.0.0.1", port)) as box:
+                back = threading.Thread(target=self._pass, args=(box, connection), daemon=True)
+                back.start()
+                self._pass(connection, box)
+                back.join()
+
+    @staticmethod
+    def _pass(source, target):
+        try:
+            while data := source.recv(65536):
+                target.sendall(data)
+        except OSError:
+            pass
+        for each in (source, target):
+            try:
+                each.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
+class sshSession(paramiko.ServerInterface):
+    """Runs commands and shells for real, as this user."""
+
+    def __init__(self, stopping):
+        self._stopping = stopping
+        self._sizes = {}
+        self._terminals = {}
+
+    def check_auth_password(self, username, password):
+        good = (username, password) == (USERNAME, PASSWORD)
+        return paramiko.AUTH_SUCCESSFUL if good else paramiko.AUTH_FAILED
+
+    def get_allowed_auths(self, username):
+        return "password"
+
+    def check_channel_request(self, kind, chanid):
+        return paramiko.OPEN_SUCCEEDED
+
+    def check_channel_exec_request(self, channel, command):
+        if command == b"never answer":
+            self._stopping.wait()
+        if command == b"refuse":
+            return False
+        threading.Thread(target=self._run, args=(channel, command), daemon=True).start()
+        return True
+
+    def _run(self, channel, command):
+        # The end of the input comes after the client has the answer to its request, so
+        # nothing below can overtake that answer.
+        given = b""
+        while data := channel.recv(65536):
+            given += data
+        if command == b"drop the connection":
+            channel.get_transport().close()
+            return
+        process = subprocess.Popen(["sh", "-c", command], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with process:
+            process.stdin.write(given)
+            process.stdin.close()
+            errors = threading.Thread(target=self._send, daemon=True,
+                                      args=(process, process.stderr, channel.sendall_stderr))
+            errors.start()
+            self._send(process, process.stdout, channel.sendall)
+            errors.join()
+            code = process.wait()
+        if code >= 0:
+            channel.send_exit_status(code)
+        channel.shutdown_write()
+        channel.close()
+
+    @staticmethod
+    def _send(process, source, send):
+        try:
+            while data := source.read1(65536):
+                send(data)
+        except OSError:
+            process.kill()
+
+    def check_channel_pty_request(self, channel, term, width, height, *_):
+        self._sizes[channel.get_id()] = (width, height)
+        return True
+
+    def check_channel_window_change_request(self, channel, width, height, *_):
+        self._resize(self._terminals[channel.get_id()], width, height)
+        return True
+
+    @staticmethod
+    def _resize(terminal, width, height):
+        fcntl.ioctl(terminal, termios.TIOCSWINSZ, struct.pack("HHHH", height, width, 0, 0))
+
+    def check_channel_shell_request(self, channel):
+        near, far = os.openpty()
+        self._terminals[channel.get_id()] = near
+        self._resize(near, *self._sizes[channel.get_id()])
+        process = subprocess.Popen(["sh"], stdin=far, stdout=far, stderr=far, start_new_session=True)
+        os.close(far)
+        threading.Thread(target=self._fromTerminal, args=(near, channel), daemon=True).start()
+        threading.Thread(target=self._toTerminal, args=(near, channel, process), daemon=True).start()
+        return True
+
+    @staticmethod
+    def _fromTerminal(near, channel):
+        try:
+            while data := os.read(near, 65536):
+                channel.sendall(data)
+        except OSError:  # Linux reports the end of a terminal as an error.
+            pass
+        channel.close()
+
+    @staticmethod
+    def _toTerminal(near, channel, process):
+        try:
+            while data := channel.recv(65536):
+                os.write(near, data)
+        except OSError:
+            pass
+        process.kill()
+        process.wait()
+        os.close(near)
+
+
+class sshServer(tcpServer):
+    """An SSH server with the given host keys."""
+
+    def __init__(self, *hostKeys, **options):
+        self._hostKeys = hostKeys
+        self._options = options
+        self._stopping = threading.Event()
+        self._transports = []
+        super().__init__()
+
+    def handle(self, connection):
+        transport = paramiko.Transport(connection, **self._options)
+        self._transports.append(transport)
+        for key in self._hostKeys:
+            transport.add_server_key(key)
+        try:
+            transport.start_server(server=sshSession(self._stopping))
+        except (paramiko.SSHException, EOFError, OSError):
+            pass  # A client that refuses the host key leaves here.
+
+    def dropAll(self):
+        """Close every connection, as a box that restarts does."""
+        for transport in self._transports:
+            transport.close()
+
+    def stop(self):
+        self._stopping.set()
+        self.dropAll()
+        super().stop()

@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+#/* *****************************************************************************
+# *
+# * If not stated otherwise in this file or this component's LICENSE file the
+# * following copyright and licenses apply:
+# *
+# * Copyright 2026 RDK Management
+# *
+# * Licensed under the Apache License, Version 2.0 (the "License");
+# * you may not use this file except in compliance with the License.
+# * You may obtain a copy of the License at
+# *
+# *
+# http://www.apache.org/licenses/LICENSE-2.0
+# *
+# * Unless required by applicable law or agreed to in writing, software
+# * distributed under the License is distributed on an "AS IS" BASIS,
+# * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# * See the License for the specific language governing permissions and
+# * limitations under the License.
+# *
+#* ******************************************************************************
+#*
+#*   ** Project      : RAFT
+#*   ** @addtogroup  : tests
+#*   ** @date        : 30/12/2026
+#*   **
+#*   ** @brief : Unit tests for building consoles from the rack configuration
+#*   **
+#/* ******************************************************************************
+
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+sys.path.append(os.path.join(os.path.dirname(os.path.realpath(__file__)), ".."))
+
+from framework.core.deviceManager import consoleClass
+
+PROXY = "socks5h://127.0.0.1:1080"
+
+
+class TestConsoleConfig(unittest.TestCase):
+    """consoleClass passes the settings of a console to its session."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.workspace = folder.name + "/"
+
+    def session(self, **config):
+        return consoleClass(Mock(), self.workspace, {"default": config}).session
+
+    def serial(self, **config):
+        near, far = os.openpty()
+        self.addCleanup(os.close, near)
+        self.addCleanup(os.close, far)
+        session = self.session(type="serial", port=os.ttyname(far), **config)
+        self.addCleanup(session.close)
+        return session.serialCon
+
+    def telnet(self, **config):
+        session = self.session(type="telnet", ip="box", username="root", password="secret", **config)
+        self.addCleanup(session.sessionLogHand.close)
+        return session
+
+    def test_ssh_proxy_and_known_hosts(self):
+        session = self.session(type="ssh", ip="box", username="root", proxy=PROXY, known_hosts="hosts")
+        self.assertEqual((session.proxy, session.known_hosts), (PROXY, "hosts"))
+
+    def test_ssh_without_them(self):
+        session = self.session(type="ssh", ip="box", username="root")
+        self.assertEqual((session.proxy, session.known_hosts), (None, None))
+
+    def test_telnet_proxy(self):
+        self.assertEqual(self.telnet(proxy=PROXY).proxy, PROXY)
+
+    def test_telnet_without_a_proxy(self):
+        self.assertIsNone(self.telnet().proxy)
+
+    def test_telnet_session_log_is_in_the_log_folder(self):
+        self.assertEqual(self.telnet().sessionLogFile, self.workspace + "session.log")
+
+    def test_telnet_keeps_what_a_serial_console_logged(self):
+        with open(self.workspace + "session.log", "w", encoding="utf-8") as log:
+            log.write("booting")
+        self.telnet()
+        with open(self.workspace + "session.log", encoding="utf-8") as log:
+            self.assertEqual(log.read(), "booting")
+
+    def test_serial_settings(self):
+        port = self.serial(dataBits=7, parity="Odd", stopBits=2, flowControl="rtscts")
+        self.assertEqual((port.bytesize, port.parity, port.stopbits, port.rtscts), (7, "O", 2, True))
+
+    def test_serial_defaults(self):
+        port = self.serial()
+        settings = (port.baudrate, port.bytesize, port.parity, port.stopbits, port.xonxoff, port.rtscts)
+        self.assertEqual(settings, (115200, 8, "N", 1, False, False))
+
+
+if __name__ == "__main__":
+    unittest.main()
